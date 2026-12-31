@@ -34,15 +34,16 @@ After editing the manifest, an asset, template, or encrypted secret, run `doctor
 rv --headless restore <profile> --dry-run --non-interactive
 ```
 
-A dry run does not change targets, create snapshots, fetch remote keys/repos, run hooks, or write
-the lockfile or package cache; it previews declared package sources and packages read-only. A real
-restore changes the machine and can configure system package repositories and run package managers,
-hooks, and plugins; run it only when the user explicitly asks to apply the change. Under
-`--headless`, configuring system-level repositories (APT, DNF, or `--system` Flatpak remotes)
-requires root or passwordless `sudo` (`sudo -n true`) and fails fast otherwise. Do not use
-`--no-plugins` or `--force-packages` unless diagnosing the corresponding subsystem. Treat a
-non-interactive prompt conflict as a finding; do not weaken its conflict strategy merely to make
-validation pass.
+A dry run does not change targets, create snapshots, fetch remote keys/repos, run hooks or `unless`
+guards, or write the lockfile or package cache; it previews declared package sources, packages, and
+`creates`-guarded lifecycle hooks read-only. A real restore changes the machine and can configure
+system package repositories and run package managers, hooks, and plugins; run it only when the user
+explicitly asks to apply the change. Under `--headless`, configuring system-level repositories (APT,
+DNF, or `--system` Flatpak remotes) requires root or passwordless `sudo` (`sudo -n true`) and fails
+fast otherwise; hooks run in a detached session with `RV_HEADLESS=1` and inject `-n` into direct
+`sudo` commands. Do not use `--no-plugins` or `--force-packages` unless diagnosing the corresponding
+subsystem. Treat a non-interactive prompt conflict as a finding; do not weaken its conflict strategy
+merely to make validation pass.
 
 If Revive reports an incomplete transaction, stop normal operations and ask before running
 `rv recover`; do not delete journals or backups manually. Recovery changes machine state, and
@@ -58,6 +59,12 @@ effects.
   (root, per-profile, or `machine/{hostname}.yaml`) instead of per-asset shell hooks. Remote URLs
   must use `https://`, APT keyrings must live under `/etc/apt/keyrings/` or `/usr/share/keyrings/`,
   and dynamic values may use `{codename}`, `{distro}`, `{version_id}`, and `{arch}`.
+- Use profile-level `hooks:` (`post_packages` and `post_restore`, overridable by `name` or disabled
+  via `enabled: false` in child profiles and `machine/{hostname}.yaml`) for post-package tooling
+  setup (e.g., Oh My Zsh, `pipx` tools) with configurable `timeout` (`1s`–`30m`, default `30s`) and
+  idempotency guards (`creates:` preferred, `unless:` direct-argv). Per-asset and per-secret
+  `hooks.pre` / `hooks.post` also support `timeout` and receive only metadata env vars (`RV_ASSET_*`),
+  never secret contents.
 - Preserve strict schema types, quoted permission modes such as `"0644"`, profile inheritance, and
   `${VAR}` / `${VAR:-default}` target syntax.
 - Never print, commit, or stage plaintext secrets or age identities. Commit only encrypted `.age`

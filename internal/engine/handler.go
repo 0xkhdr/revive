@@ -55,6 +55,7 @@ type Handler struct {
 	Identity string // "" when no identity was resolved
 	Lookup   paths.Lookup
 	Confirm  Confirm
+	Headless bool
 	// Lockfile records what rv last wrote. It is what lets conflict resolution tell a target rv
 	// owns from one the user put there. Nil means "own nothing", which is the first-run case.
 	Lockfile *lockfile.Lockfile
@@ -313,7 +314,7 @@ func (h *Handler) planTarget(asset manifest.Asset, source, target string) ([]tra
 		ops = append(ops, transaction.Operation{Type: transaction.OpTypeDelete, Target: target})
 	}
 
-	pre, err := planHooks(asset, asset.Hooks.Pre, "pre", target)
+	pre, err := h.planHooks(asset, asset.Hooks.Pre, manifest.HookStagePre, target)
 	if err != nil {
 		return nil, "", err
 	}
@@ -337,7 +338,7 @@ func (h *Handler) planTarget(asset manifest.Asset, source, target string) ([]tra
 		})
 	}
 
-	post, err := planHooks(asset, asset.Hooks.Post, "post", target)
+	post, err := h.planHooks(asset, asset.Hooks.Post, manifest.HookStagePost, target)
 	if err != nil {
 		return nil, "", err
 	}
@@ -455,9 +456,9 @@ func splitEnv(kv string) (string, string, bool) {
 	return "", "", false
 }
 
-// planHooks turns an asset's hooks into planned operations. They are planned here and executed
-// in the transaction's execute phase, never run during planning.
-func planHooks(asset manifest.Asset, hooks []manifest.Hook, stage, target string) ([]transaction.Operation, error) {
+// planHooks turns an asset's or secret's hooks into planned operations. They are planned here
+// and executed in the transaction's execute phase, never run during planning.
+func (h *Handler) planHooks(asset manifest.Asset, hooks []manifest.Hook, stage, target string) ([]transaction.Operation, error) {
 	ops := make([]transaction.Operation, 0, len(hooks))
 	for _, hook := range hooks {
 		if hook.Plugin != "" {
@@ -467,15 +468,22 @@ func planHooks(asset manifest.Asset, hooks []manifest.Hook, stage, target string
 				"are not supported, use a profile-level pre-restore/post-restore hook",
 				asset.ID, stage, hook.Plugin)
 		}
-		// Word-split now, so a quoting error fails before anything is snapshotted.
-		argv, err := splitWords(hook.Command)
+		// Expand ${VAR} and word-split now, so a quoting error or unset env var fails before
+		// anything is snapshotted.
+		argv, err := ExpandAndSplitWords(hook.Command, h.lookup())
 		if err != nil {
 			return nil, fmt.Errorf("asset %q %s-hook: %w", asset.ID, stage, err)
 		}
 		ops = append(ops, transaction.Operation{
 			Type:   transaction.OpTypeHook,
 			Target: target,
-			Hook:   &transaction.HookOp{AssetID: asset.ID, Stage: stage, Command: argv},
+			Hook: &transaction.HookOp{
+				AssetID:  asset.ID,
+				Stage:    stage,
+				Command:  argv,
+				Timeout:  hook.EffectiveTimeout(),
+				Headless: h.Headless,
+			},
 		})
 	}
 	return ops, nil

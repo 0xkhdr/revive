@@ -70,7 +70,7 @@ backup_retention:
 | `conflict_strategy` | no | `prompt` (default), `overwrite`, `skip`, or `abort`. |
 | `encrypted` | no | Boolean; forced to `true` for type `secret`. Prefer the `secrets` section. |
 | `template_vars` | no | Template context values; override environment and built-ins. |
-| `hooks.pre`, `hooks.post` | no | Lists of `{command: "..."}` entries. |
+| `hooks.pre`, `hooks.post` | no | Lists of `{command: "...", timeout: "30s"}` entries. |
 
 Conflict behavior applies when a target already exists. With `prompt`, an unchanged target that
 the current lockfile proves rv created is safely reapplied without prompting. In headless or
@@ -81,14 +81,20 @@ encrypted directory sources, `<target-basename>.age` is tried first. If no child
 directory itself is used.
 
 Per-asset hooks execute around each target inside the transaction and receive `RV_ASSET_ID`,
-`RV_ASSET_TARGET`, `RV_TX_ID`, and `RV_HOOK_STAGE`. They time out after 30 seconds. Hooks do not run
-for skipped assets or dry runs. Plugin references are not supported at asset level.
+`RV_ASSET_TARGET`, `RV_TX_ID`, and `RV_HOOK_STAGE`. Commands are word-split and executed directly
+without a shell; `${VAR}` and `${VAR:-default}` expand inside unquoted and double-quoted segments
+without re-splitting, while single-quoted segments stay literal. Optional `timeout` accepts a Go
+duration string between `1s` and `30m` (default `30s`). Hooks do not run for skipped assets or dry
+runs. Plugin references are not supported at asset level.
 
 ## Secrets
 
-Secrets accept `id`, `source`, `target`, `permissions`, and `owner`. Type and encryption are
-forced. Permissions default to `"0600"` and must not grant group or world access. Commit only the
-age ciphertext; keep identities outside the repository.
+Secrets accept `id`, `source`, `target`, `permissions`, `owner`, and `hooks` (`pre` / `post`). Type
+and encryption are forced. Permissions default to `"0600"` and must not grant group or world
+access. Secret hooks follow the same execution and `timeout` contract as asset hooks and receive
+only metadata environment variables (`RV_ASSET_ID`, `RV_ASSET_TARGET`, `RV_TX_ID`, `RV_HOOK_STAGE`)
+— never secret contents — with error output scrubbed. Commit only the age ciphertext; keep
+identities outside the repository.
 
 Use a source file for one target. For several targets, use a source directory containing one
 `<target-basename>.age` file per target:
@@ -214,12 +220,61 @@ before children; a child replaces an inherited item with the same ID. Top-level
 case-insensitive tap for `brew`). Multiple requested profiles merge in command-line order.
 Package entries are deduplicated while preserving order. Cycles and unknown references are errors.
 
+### Profile lifecycle hooks (`hooks`)
+
+Profiles (and `machine/{hostname}.yaml`) may declare lifecycle hooks under `hooks:` that run
+outside individual asset targets:
+
+- `post_packages`: runs immediately after package sources (`repositories`) and missing packages
+  are installed, so hooks can rely on tools installed by package managers (such as `git`, `zsh`, or
+  `pipx`).
+- `post_restore`: runs after `post_packages` and before `post-restore` plugins and target
+  verification.
+
+```yaml
+profiles:
+  base:
+    packages: [apt]
+    hooks:
+      post_packages:
+        - name: install oh-my-zsh
+          command: sh -c "git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git \"$HOME/.oh-my-zsh\""
+          timeout: 120s
+          creates: ${HOME}/.oh-my-zsh
+        - name: install forti-connect
+          command: pipx install forti-connect
+          timeout: 120s
+          unless: sh -c "command -v forti-connect >/dev/null 2>&1"
+      post_restore:
+        - name: install vpn-compliance binary
+          command: sudo install -m 755 ${HOME}/.local/share/vpn/vpn-compliance /usr/local/bin/vpn-compliance
+          timeout: 30s
+```
+
+Fields on each lifecycle hook entry:
+
+| Field | Required | Values/default |
+|---|---|---|
+| `name` | yes | Unique within the same stage of a profile/override; used for merging, logs, and journals. |
+| `command` | yes | Word-split and executed directly (no implicit shell). `${VAR}` / `${VAR:-default}` expand outside single quotes. |
+| `timeout` | no | Go duration string between `1s` and `30m`; defaults to `30s`. |
+| `creates` | no | Path (`${VAR}` / `${VAR:-default}` supported); skips the hook if the path already exists (`Lstat`). |
+| `unless` | no | Direct-argv guard command (no implicit shell); skips the hook if it exits `0`. Never runs in `--dry-run`. |
+| `enabled` | no | Boolean (defaults to `true`); set `false` in a child profile or machine override to disable an inherited hook. |
+
+Profile hooks inherit parent-before-child and deduplicate/override last-write-wins by `(stage,
+name)`, preserving first-seen order. Executed hooks receive `RV_HOOK_NAME`, `RV_HOOK_STAGE`,
+`RV_TX_ID`, `RV_REPO_DIR`, `RV_PROFILES`, and (under `--headless`) `RV_HEADLESS=1`, with working
+directory set to the workspace root. Failure or timeout rolls back managed filesystem targets and
+records every executed hook and its timeout in the transaction journal.
+
 ## Machine overrides
 
 Overrides default to `machine/{hostname}.yaml`; a missing file is normal. The file may contain only
-`assets`, `secrets`, `repositories`, and `packages`. Assets, secrets, and repositories replace
-resolved items by ID/name (and `enabled: false` can disable an inherited APT/DNF repo on a single
-host). Package lists append, while Node settings overwrite.
+`assets`, `secrets`, `repositories`, `packages`, and `hooks`. Assets, secrets, repositories, and
+lifecycle hooks replace resolved items by ID/name (and `enabled: false` can disable an inherited
+APT/DNF repo or lifecycle hook on a single host). Package lists append, while Node settings
+overwrite.
 
 Use overrides for genuine host differences. Keep portable values in `.env` and profiles; this
 keeps the shared manifest reviewable.

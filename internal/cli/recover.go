@@ -87,7 +87,11 @@ func (e *Env) reportHooks(inc recovery.Incomplete) {
 		e.line("")
 		e.line("These hooks already ran and were NOT reversed:")
 		for _, h := range hooks {
-			e.item("%s (%s): %v [%s]", h.AssetID, h.Stage, h.Command, h.Result)
+			if h.Timeout != "" {
+				e.item("%s (%s): %v [%s, timeout %s]", h.Label(), h.Stage, h.Command, h.Result, h.Timeout)
+			} else {
+				e.item("%s (%s): %v [%s]", h.Label(), h.Stage, h.Command, h.Result)
+			}
 		}
 		e.line("Review them if they had lasting effects.")
 	}

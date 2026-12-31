@@ -97,6 +97,7 @@ func (d *Doctor) Run() *Report {
 	d.checkSystem(report, resolved)
 	d.checkPackageSources(report, resolved)
 	d.checkAssets(report, resolved)
+	d.checkProfileHooks(report, resolved)
 	return finish(report)
 }
 
@@ -317,7 +318,7 @@ func (d *Doctor) checkOne(report *Report, h *engine.Handler, asset manifest.Asse
 	if sourceExists && asset.Type == manifest.TypeTemplate {
 		d.checkTemplateSyntax(report, asset, source)
 	}
-	d.checkHooks(report, asset)
+	d.checkHooks(report, h, asset)
 
 	report.ChecksRun++
 	targets, err := h.Targets(asset)
@@ -351,30 +352,105 @@ func (d *Doctor) checkTemplateSyntax(report *Report, asset manifest.Asset, sourc
 	}
 }
 
-// checkHooks reports a hook whose argv[0] is not on PATH, which would otherwise fail halfway
-// through a transaction.
-func (d *Doctor) checkHooks(report *Report, asset manifest.Asset) {
+// checkHooks reports an asset or secret hook whose command cannot be parsed/interpolated or
+// whose argv[0] is not on PATH, which would otherwise fail halfway through a transaction.
+func (d *Doctor) checkHooks(report *Report, h *engine.Handler, asset manifest.Asset) {
 	detector := d.Platform
 	if detector == nil {
 		detector = platform.Default
 	}
+	lookup := h.Lookup
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
 
-	for stage, hooks := range map[string][]manifest.Hook{"pre": asset.Hooks.Pre, "post": asset.Hooks.Post} {
-		for _, hook := range hooks {
+	stages := []struct {
+		stage string
+		hooks []manifest.Hook
+	}{
+		{manifest.HookStagePre, asset.Hooks.Pre},
+		{manifest.HookStagePost, asset.Hooks.Post},
+	}
+	for _, st := range stages {
+		for _, hook := range st.hooks {
 			if hook.Command == "" {
 				continue
 			}
 			report.ChecksRun++
-			argv, err := engine.SplitWords(hook.Command)
+			argv, err := engine.ExpandAndSplitWords(hook.Command, lookup)
 			if err != nil {
 				report.add(CategoryHookCommand, Warning,
-					"asset %q %s-hook could not be parsed: %s", asset.ID, stage, err)
+					"asset %q %s-hook could not be parsed: %s", asset.ID, st.stage, err)
 				continue
 			}
 			if !detector.HasTool(argv[0]) && !filepath.IsAbs(argv[0]) {
 				report.add(CategoryHookCommand, Warning,
 					"asset %q %s-hook command %q is not on PATH, so the hook will fail mid-transaction",
-					asset.ID, stage, argv[0])
+					asset.ID, st.stage, argv[0])
+			}
+		}
+	}
+}
+
+// checkProfileHooks validates profile-level lifecycle hooks read-only without executing commands
+// or unless guards.
+func (d *Doctor) checkProfileHooks(report *Report, resolved *profile.Resolved) {
+	if !resolved.Hooks.HasAny() {
+		return
+	}
+	detector := d.Platform
+	if detector == nil {
+		detector = platform.Default
+	}
+	h := d.handler()
+	lookup := h.Lookup
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	hasPackages := len(sortedGroups(resolved)) > 0
+
+	stages := []struct {
+		stage string
+		hooks []manifest.ProfileHook
+	}{
+		{manifest.HookStagePostPackages, resolved.Hooks.PostPackages},
+		{manifest.HookStagePostRestore, resolved.Hooks.PostRestore},
+	}
+	for _, st := range stages {
+		for _, hook := range st.hooks {
+			if !hook.IsEnabled() {
+				continue
+			}
+			report.ChecksRun++
+			argv, err := engine.ExpandAndSplitWords(hook.Command, lookup)
+			if err != nil {
+				report.add(CategoryHookCommand, Warning,
+					"profile %s hook %q command could not be parsed: %s", st.stage, hook.Name, err)
+			} else if !detector.HasTool(argv[0]) && !filepath.IsAbs(argv[0]) {
+				if hasPackages {
+					report.add(CategoryHookCommand, Info,
+						"profile %s hook %q command %q is not currently on PATH (may be installed during package setup)",
+						st.stage, hook.Name, argv[0])
+				} else {
+					report.add(CategoryHookCommand, Warning,
+						"profile %s hook %q command %q is not on PATH, so the hook will fail during restore",
+						st.stage, hook.Name, argv[0])
+				}
+			}
+
+			if hook.Creates != "" {
+				report.ChecksRun++
+				if _, err := paths.Interpolate(hook.Creates, lookup); err != nil {
+					report.add(CategoryHookCommand, Warning,
+						"profile %s hook %q creates path could not be resolved: %s", st.stage, hook.Name, err)
+				}
+			}
+			if hook.Unless != "" {
+				report.ChecksRun++
+				if _, err := engine.ExpandAndSplitWords(hook.Unless, lookup); err != nil {
+					report.add(CategoryHookCommand, Warning,
+						"profile %s hook %q unless guard could not be parsed: %s", st.stage, hook.Name, err)
+				}
 			}
 		}
 	}

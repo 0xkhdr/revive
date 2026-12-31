@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/0xkhdr/revive/internal/paths"
 )
 
 func TestSplitWords(t *testing.T) {
@@ -56,4 +58,57 @@ func TestSplitWordsDoesNotInterpretMetacharacters(t *testing.T) {
 	got, err := splitWords(`echo a;rm -rf / && whoami`)
 	require.NoError(t, err)
 	require.Equal(t, []string{"echo", "a;rm", "-rf", "/", "&&", "whoami"}, got)
+}
+
+func TestExpandAndSplitWords(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{
+		"HOME": "/home/my user",
+		"BIN":  "/usr/local/bin",
+	}
+	lookup := func(k string) (string, bool) {
+		v, ok := env[k]
+		return v, ok
+	}
+
+	t.Run("expands bare and double-quoted vars without re-splitting spaces", func(t *testing.T) {
+		t.Parallel()
+		got, err := ExpandAndSplitWords(
+			`sudo install -m 755 ${HOME}/.local/share/vpn/vpn-compliance "${BIN}/vpn-compliance"`,
+			lookup,
+		)
+		require.NoError(t, err)
+		require.Equal(t, []string{
+			"sudo", "install", "-m", "755",
+			"/home/my user/.local/share/vpn/vpn-compliance",
+			"/usr/local/bin/vpn-compliance",
+		}, got)
+	})
+
+	t.Run("supports default values", func(t *testing.T) {
+		t.Parallel()
+		got, err := ExpandAndSplitWords(`echo ${MISSING:-fallback} "${OTHER:-with spaces}"`, lookup)
+		require.NoError(t, err)
+		require.Equal(t, []string{"echo", "fallback", "with spaces"}, got)
+	})
+
+	t.Run("keeps single-quoted and escaped vars literal for sh -c", func(t *testing.T) {
+		t.Parallel()
+		got, err := ExpandAndSplitWords(`sh -c 'X=1; echo ${X}' "\${LITERAL}"`, lookup)
+		require.NoError(t, err)
+		require.Equal(t, []string{"sh", "-c", "X=1; echo ${X}", "${LITERAL}"}, got)
+	})
+
+	t.Run("preserves bare $HOME for sh -c without error", func(t *testing.T) {
+		t.Parallel()
+		got, err := ExpandAndSplitWords(`sh -c "git clone https://example.com \"$HOME/.oh-my-zsh\""`, lookup)
+		require.NoError(t, err)
+		require.Equal(t, []string{"sh", "-c", `git clone https://example.com "$HOME/.oh-my-zsh"`}, got)
+	})
+
+	t.Run("fails fast on unset required var", func(t *testing.T) {
+		t.Parallel()
+		_, err := ExpandAndSplitWords(`echo ${NO_SUCH_VAR}`, lookup)
+		require.ErrorIs(t, err, paths.ErrUnsetVariable)
+	})
 }

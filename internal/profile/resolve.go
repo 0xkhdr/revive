@@ -28,6 +28,7 @@ type Resolved struct {
 	Packages     map[string][]string // provider name -> package names
 	DockerImages []string
 	Node         manifest.NodeConfig
+	Hooks        manifest.ProfileHooks
 
 	// order records asset and secret IDs in resolution order, so the engine's plan is
 	// deterministic rather than map-iteration order.
@@ -177,6 +178,28 @@ func (r *Resolved) PutRepositories(repos manifest.Repositories) {
 	}
 }
 
+// PutHooks merges lifecycle hooks last-write-wins by stage and trimmed name, preserving
+// first-seen order when replacing an existing entry.
+func (r *Resolved) PutHooks(hooks manifest.ProfileHooks) {
+	r.Hooks.PostPackages = mergeProfileHooks(r.Hooks.PostPackages, hooks.PostPackages)
+	r.Hooks.PostRestore = mergeProfileHooks(r.Hooks.PostRestore, hooks.PostRestore)
+}
+
+func mergeProfileHooks(dst, src []manifest.ProfileHook) []manifest.ProfileHook {
+	for _, hook := range src {
+		key := strings.TrimSpace(hook.Name)
+		idx := slices.IndexFunc(dst, func(existing manifest.ProfileHook) bool {
+			return strings.TrimSpace(existing.Name) == key
+		})
+		if idx >= 0 {
+			dst[idx] = hook
+		} else {
+			dst = append(dst, hook)
+		}
+	}
+	return dst
+}
+
 // ParseNames splits profile arguments. `-p base -p work` and `-p base,work` are equivalent, and
 // both normalize to the same list.
 func ParseNames(args ...string) []string {
@@ -237,6 +260,7 @@ func merge(dst, src *Resolved) {
 	if src.Node.Version != "" {
 		dst.Node.Version = src.Node.Version
 	}
+	dst.PutHooks(src.Hooks)
 }
 
 func resolveRecursive(m *manifest.Manifest, name string, out *Resolved, visited []string) error {
@@ -317,5 +341,8 @@ func resolveRecursive(m *manifest.Manifest, name string, out *Resolved, visited 
 
 	// 5. Profile-level repositories override inherited and global entries by name.
 	out.PutRepositories(p.Repositories)
+
+	// 6. Profile-level lifecycle hooks merge parent-before-child and override by stage+name.
+	out.PutHooks(p.Hooks)
 	return nil
 }

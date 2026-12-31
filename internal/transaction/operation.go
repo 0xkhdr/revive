@@ -1,5 +1,7 @@
 package transaction
 
+import "time"
+
 // Operation types.
 const (
 	OpTypeCopy    = "copy"
@@ -23,12 +25,39 @@ type SourceBytes struct{ Data []byte }
 func (SourcePath) isSource()  {}
 func (SourceBytes) isSource() {}
 
-// HookOp is a per-asset hook, already word-split at plan time so a quoting error fails before
-// anything is snapshotted.
+// HookOp is a planned hook (per-asset/secret or profile lifecycle), already word-split at plan
+// time so a quoting error fails before anything is snapshotted.
 type HookOp struct {
-	AssetID string
-	Stage   string // pre | post
-	Command []string
+	AssetID  string
+	Name     string // set for profile lifecycle hooks
+	Stage    string // pre | post | post_packages | post_restore
+	Command  []string
+	Timeout  time.Duration // <= 0 falls back to HookTimeout
+	RepoDir  string        // optional working directory / RV_REPO_DIR for lifecycle hooks
+	Profiles []string      // optional RV_PROFILES for lifecycle hooks
+	Headless bool
+}
+
+// EffectiveTimeout returns the hook's configured timeout, or HookTimeout when unset.
+func (h HookOp) EffectiveTimeout() time.Duration {
+	if h.Timeout > 0 {
+		return h.Timeout
+	}
+	return HookTimeout
+}
+
+// Label returns a human-readable identifier for logs, journals, and error messages.
+func (h HookOp) Label() string {
+	switch {
+	case h.AssetID != "" && h.Name != "":
+		return h.AssetID + "/" + h.Name
+	case h.AssetID != "":
+		return h.AssetID
+	case h.Name != "":
+		return h.Name
+	default:
+		return "hook"
+	}
 }
 
 // Operation is one planned filesystem mutation, or one planned hook.

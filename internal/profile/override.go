@@ -23,6 +23,7 @@ type Override struct {
 	Secrets      []manifest.Secret      `json:"secrets,omitempty"`
 	Repositories *manifest.Repositories `json:"repositories,omitempty"`
 	Packages     *manifest.Packages     `json:"packages,omitempty"`
+	Hooks        *manifest.ProfileHooks `json:"hooks,omitempty"`
 }
 
 // OverridePath resolves the configured override path pattern for a hostname. It returns "" when
@@ -95,6 +96,12 @@ func ApplyOverrides(m *manifest.Manifest, r *Resolved, repoDir, hostname string)
 		if o.Packages.Node.Version != "" {
 			r.Node.Version = o.Packages.Node.Version
 		}
+	}
+	if o.Hooks != nil {
+		if err := o.Hooks.Validate(); err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrOverride, path, err)
+		}
+		r.PutHooks(*o.Hooks)
 	}
 	return nil
 }

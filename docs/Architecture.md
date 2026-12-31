@@ -17,13 +17,15 @@ the user's XDG directories. Packages under `internal/` are not a Go library API.
 6. Execute each target: delete, pre-hook, atomic write/symlink, permissions/owner, post-hook.
 7. For each active package manager in deterministic order (skipping managers that do not apply to
    the current OS), configure declared package sources (`repositories`) idempotently, then install
-   missing packages.
-8. Run `post-restore` plugins and verify target existence and permissions.
+   missing packages, followed by profile `hooks.post_packages`.
+8. Run profile `hooks.post_restore`, then `post-restore` plugins, and verify target existence and
+   permissions.
 9. Atomically write the lockfile, commit the journal, then optionally prune old snapshots.
 
 Planning is read-only and may run concurrently. `--dry-run` stops before snapshots and hooks,
-previewing declared package sources and missing packages read-only without network fetches or disk
-writes. `--preview` uses the drift engine instead of the restore planner.
+previewing declared package sources, missing packages, and `creates`-guarded lifecycle hooks
+read-only without network fetches, disk writes, or executing hooks/`unless` guards. `--preview`
+uses the drift engine instead of the restore planner.
 
 Rollback restores filesystem state from the journal snapshot. It cannot undo side effects from a
 hook, plugin, package manager, external repository/source configuration, service restart, network
@@ -72,8 +74,14 @@ implementation.
 
 ## Security and trust boundaries
 
-- Manifest and hook content is trusted, reviewed input. Hook commands are word-split and executed
-  directly, without an implicit shell. Use `sh -c` explicitly only when shell syntax is required.
+- Manifest and hook content is trusted, reviewed input. Hook commands (and `unless` guards) are
+  word-split with quote-aware `${VAR}` / `${VAR:-default}` expansion and executed directly, without
+  an implicit shell. Use `sh -c` explicitly only when shell syntax is required. Hooks enforce a
+  configurable timeout (`1s`–`30m`, default `30s`) with process-group termination on timeout; under
+  `--headless`, hooks run in a detached session and direct `sudo` commands automatically receive
+  `-n` so password prompts cannot hang. Secret hooks receive only metadata environment variables
+  (never secret contents) and scrub error output. Each executed hook is persisted to the journal
+  before and after execution.
 - Asset sources must be relative and remain inside the repository. Machine override paths receive
   the same traversal protection. Missing environment variables are hard errors.
 - Secrets are age-encrypted at rest, decrypted in memory, written atomically with restrictive

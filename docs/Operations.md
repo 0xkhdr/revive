@@ -26,11 +26,12 @@ $ rv restore base --dry-run
 $ rv restore base
 ```
 
-`doctor` checks configuration, declared package sources (`package_source`), and host prerequisites
-without mutation. `status` reports drift; `diff` shows content changes. `restore --dry-run`
-validates the real plan and previews which package sources and packages are already present versus
-would be added, while creating no snapshot, fetching nothing over HTTP, running no hook, and
-writing no lockfile or package cache. Review before a first restore or any overwrite strategy.
+`doctor` checks configuration, declared package sources (`package_source`), hooks (`hook_command`),
+and host prerequisites without mutation. `status` reports drift; `diff` shows content changes.
+`restore --dry-run` validates the real plan and previews package sources, missing packages, and
+profile lifecycle hooks (`creates` paths checked read-only), while creating no snapshot, fetching
+nothing over HTTP, running no hook or `unless` guard, and writing no lockfile or package cache.
+Review before a first restore or any overwrite strategy.
 
 Use `rv backup base --dry-run` before pulling edited machine files into the repository. Template
 assets are skipped because rendered output cannot be reversed into source. Review and commit the
@@ -88,9 +89,10 @@ $ rv recover --auto
 ```
 
 Rollback restores snapshotted files. Discard keeps current files and clears the recovery record;
-choose it only after inspecting the state. The recovery report lists both hooks that ran and
-external package repository changes (keyrings, `.sources`/`.repo` files, Flatpak remotes, Brew
-taps) because their external effects cannot be reversed.
+choose it only after inspecting the state. The recovery report lists both executed hooks (per-asset,
+per-secret, and profile lifecycle hooks along with their timeouts and outcomes) and external package
+repository changes (keyrings, `.sources`/`.repo` files, Flatpak remotes, Brew taps) because their
+external effects cannot be reversed.
 
 Prune snapshots safely:
 
@@ -108,7 +110,9 @@ that are safe for the job and use structured output where available. When a rest
 privileges to configure system package repositories (such as `/etc/apt/sources.list.d`,
 `/etc/yum.repos.d`, `apt-get update`, or `--system` Flatpak remotes), `--headless` verifies
 non-interactive elevation via `sudo -n true` and fails immediately if passwordless `sudo` (or
-root) is unavailable:
+root) is unavailable. Hooks executed under `--headless` receive `RV_HEADLESS=1`, run in a detached
+session without a controlling terminal, and automatically inject `-n` on direct `sudo` invocations
+so they fail fast rather than blocking on a password prompt:
 
 ```console
 $ rv --headless doctor --json

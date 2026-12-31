@@ -125,6 +125,56 @@ func TestRecoverReportsExecutedHooks(t *testing.T) {
 	require.Contains(t, out, "nginx")
 }
 
+func TestRecoverReportsLifecycleHooksAndTimeouts(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	require.NoError(t, os.MkdirAll(h.env.Paths.JournalDir, 0o755))
+	require.NoError(t, transaction.WriteJournal(h.env.Paths.JournalPath("lifecycle"), &transaction.Journal{
+		TxID: "lifecycle", Status: transaction.StatusExecuting, Timestamp: 1700000000,
+		ExecutedHooks: []transaction.ExecutedHook{
+			{
+				Name:    "install oh-my-zsh",
+				Stage:   "post_packages",
+				Command: []string{"git", "clone", "https://example.com/omz.git"},
+				Timeout: "2m0s",
+				Result:  transaction.HookTimedOut,
+			},
+		},
+	}))
+
+	out, err := h.run("recover", "--auto")
+	require.NoError(t, err)
+	require.Contains(t, out, "install oh-my-zsh (post_packages)")
+	require.Contains(t, out, "timeout, timeout 2m0s")
+}
+
+func TestRestoreDryRunRendersPlannedHooks(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	existing := filepath.Join(h.work, "already-here")
+	require.NoError(t, os.WriteFile(existing, []byte("ok"), 0o644))
+
+	h.write("manifest.yaml", fmt.Sprintf(`
+version: 2
+profiles:
+  base:
+    hooks:
+      post_packages:
+        - name: skip-me
+          command: echo skip
+          creates: %s
+        - name: run-me
+          command: echo run
+          timeout: 120s
+`, existing))
+
+	out, err := h.run("restore", "base", "--dry-run")
+	require.NoError(t, err)
+	require.Contains(t, out, "Planned hooks")
+	require.Contains(t, out, "[post_packages] skip-me (skipped)")
+	require.Contains(t, out, "[post_packages] run-me (would run, timeout 2m0s)")
+}
+
 // External package repository changes are reported on recovery alongside hooks.
 func TestRecoverReportsExternalChanges(t *testing.T) {
 	t.Parallel()

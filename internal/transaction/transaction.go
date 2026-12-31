@@ -349,32 +349,68 @@ func (t *Transaction) copy(op Operation) error {
 }
 
 func (t *Transaction) runHook(ctx context.Context, op Operation) error {
-	hook := *op.Hook
-	// Record the hook BEFORE running it: one that starts and then fails or times out still ran,
-	// and the user needs to know that.
+	return t.executeHook(ctx, *op.Hook, op.Target)
+}
+
+// RunLifecycleHook executes a profile-level lifecycle hook (such as post_packages or
+// post_restore), enforcing its configured timeout and recording it durably in the transaction
+// journal before and after execution.
+func (t *Transaction) RunLifecycleHook(ctx context.Context, hook HookOp) error {
+	return t.executeHook(ctx, hook, "")
+}
+
+func (t *Transaction) executeHook(ctx context.Context, hook HookOp, target string) error {
+	timeout := hook.EffectiveTimeout()
+	// Record and persist the hook BEFORE running it: one that starts and then fails, times out,
+	// or is killed by a crash still ran, and the user needs to know that.
 	record := ExecutedHook{
 		AssetID: hook.AssetID,
+		Name:    hook.Name,
 		Stage:   hook.Stage,
 		Command: hook.Command,
+		Timeout: timeout.String(),
 		Started: float64(t.now().UnixNano()) / float64(time.Second),
-		Result:  HookOK,
+		Result:  HookRunning,
 	}
 	idx := len(t.ExecutedHooks)
 	t.ExecutedHooks = append(t.ExecutedHooks, record)
+	if t.Status != StatusPending {
+		if err := t.flush(); err != nil {
+			t.log.Warn("persisting started hook to journal", "hook", hook.Label(), "stage", hook.Stage, "error", err)
+		}
+	}
 
-	hookCtx, cancel := context.WithTimeout(ctx, HookTimeout)
+	hookCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	err := t.runner(hookCtx, hook, op.Target, t.TxID)
+	err := t.runner(hookCtx, hook, target, t.TxID)
+	switch {
+	case err == nil:
+		t.ExecutedHooks[idx].Result = HookOK
+	case errors.Is(hookCtx.Err(), context.DeadlineExceeded):
+		t.ExecutedHooks[idx].Result = HookTimedOut
+	default:
+		t.ExecutedHooks[idx].Result = HookFailed
+	}
+
+	if t.Status != StatusPending {
+		if flushErr := t.flush(); flushErr != nil {
+			t.log.Warn("persisting hook result to journal", "hook", hook.Label(), "stage", hook.Stage, "error", flushErr)
+		}
+	}
+
+	label := hook.Label()
+	scope := "hook"
+	if hook.AssetID != "" {
+		scope = "asset"
+	}
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(hookCtx.Err(), context.DeadlineExceeded):
-		t.ExecutedHooks[idx].Result = HookTimedOut
-		return fmt.Errorf("%w: asset %q %s hook timed out after %s", ErrHookFailed, hook.AssetID, hook.Stage, HookTimeout)
+		return fmt.Errorf("%w: %s %q %s hook timed out after %s", ErrHookFailed, scope, label, hook.Stage, timeout)
 	default:
-		t.ExecutedHooks[idx].Result = HookFailed
-		return fmt.Errorf("%w: asset %q %s hook: %w", ErrHookFailed, hook.AssetID, hook.Stage, err)
+		return fmt.Errorf("%w: %s %q %s hook: %w", ErrHookFailed, scope, label, hook.Stage, err)
 	}
 }
 

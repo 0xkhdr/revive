@@ -71,6 +71,9 @@ func (m *Manifest) Validate() error {
 		if err := p.Repositories.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("profile %q: %w", name, err))
 		}
+		if err := p.Hooks.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("profile %q: %w", name, err))
+		}
 		for _, group := range p.Packages {
 			if _, ok := m.Packages.List(group); !ok && group != "docker" && group != "node" {
 				fail("profile %q references unknown package group %q", name, group)
@@ -126,16 +129,8 @@ func (a *Asset) Validate() error {
 			fail("%s", err)
 		}
 	}
-	for stage, hooks := range map[string][]Hook{"pre": a.Hooks.Pre, "post": a.Hooks.Post} {
-		for _, h := range hooks {
-			switch {
-			case h.Plugin != "":
-				fail("%s hook references plugin %q: plugin hooks are not supported at the asset "+
-					"level, use a profile-level pre-restore/post-restore hook", stage, h.Plugin)
-			case h.Command == "":
-				fail("%s hook must set `command`", stage)
-			}
-		}
+	if err := validateAssetHooks("asset", a.ID, a.Hooks); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
@@ -168,6 +163,9 @@ func (s *Secret) Validate() error {
 		fail("%s", err)
 	case mode&0o077 != 0:
 		fail("permissions %q grant group or world access; secrets must not", s.Permissions)
+	}
+	if err := validateAssetHooks("secret", s.ID, s.Hooks); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

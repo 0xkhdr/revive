@@ -2,11 +2,13 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -72,6 +74,24 @@ type Options struct {
 	Prune         bool
 }
 
+// GuardRunner evaluates a profile hook's `unless` idempotency guard without a shell.
+type GuardRunner func(ctx context.Context, argv []string, repoDir string, headless bool) error
+
+// defaultGuardTimeout bounds how long an `unless` guard may run.
+const defaultGuardTimeout = 10 * time.Second
+
+// HookPlan summarizes a profile-level lifecycle hook during --dry-run or after execution.
+type HookPlan struct {
+	Stage     string
+	Name      string
+	Command   []string
+	Timeout   time.Duration
+	Creates   string
+	HasUnless bool
+	Skipped   bool
+	Reason    string
+}
+
 // PackagePlan summarizes what would happen for one package manager during --dry-run.
 type PackagePlan struct {
 	Group            string
@@ -91,6 +111,7 @@ type Result struct {
 	Packages     int
 	Sources      []providers.SourceStatus
 	PackagePlans []PackagePlan
+	HookPlans    []HookPlan
 	LockfilePath string
 	DryRun       bool
 }
@@ -98,17 +119,20 @@ type Result struct {
 // Restorer drives the fourteen-step apply order. Every seam it needs is a field, so a test can
 // run a whole restore inside t.TempDir() without touching the machine.
 type Restorer struct {
-	Paths      paths.Config
-	Log        *slog.Logger
-	Now        func() time.Time
-	Runner     providers.Runner
-	Platform   *platform.Detector
-	HTTPClient *http.Client
-	EUID       func() int
-	RootDir    string
-	Hostname   string
-	Confirm    Confirm
-	Scrubber   *scrub.Scrubber
+	Paths       paths.Config
+	Log         *slog.Logger
+	Now         func() time.Time
+	Runner      providers.Runner
+	HookRunner  transaction.HookRunner
+	GuardRunner GuardRunner
+	Lookup      paths.Lookup
+	Platform    *platform.Detector
+	HTTPClient  *http.Client
+	EUID        func() int
+	RootDir     string
+	Hostname    string
+	Confirm     Confirm
+	Scrubber    *scrub.Scrubber
 
 	// Plugins is nil until stage 12 supplies one; nil means no plugins.
 	Plugins PluginRunner
@@ -146,6 +170,20 @@ func (r *Restorer) scrubber() *scrub.Scrubber {
 		return r.Scrubber
 	}
 	return scrub.Default
+}
+
+func (r *Restorer) lookup() paths.Lookup {
+	if r.Lookup != nil {
+		return r.Lookup
+	}
+	return os.LookupEnv
+}
+
+func (r *Restorer) guardRunner() GuardRunner {
+	if r.GuardRunner != nil {
+		return r.GuardRunner
+	}
+	return transaction.ExecGuard
 }
 
 // Restore applies the repository to the machine.
@@ -195,9 +233,10 @@ func (r *Restorer) Restore(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	tx := transaction.New(transaction.Options{
-		Paths: r.Paths,
-		Now:   r.now,
-		Log:   r.log(),
+		Paths:  r.Paths,
+		Now:    r.now,
+		Log:    r.log(),
+		Runner: r.HookRunner,
 	})
 	result := &Result{TxID: tx.TxID, Profiles: opts.Profiles, DryRun: opts.DryRun}
 
@@ -237,15 +276,23 @@ func (r *Restorer) Restore(ctx context.Context, opts Options) (*Result, error) {
 	result.Assets = len(resolved.Assets) - len(result.Skipped)
 	result.Secrets = len(resolved.Secrets)
 
+	lifecycleHooks, err := r.planLifecycleHooks(resolved)
+	if err != nil {
+		return nil, err
+	}
+
 	if opts.DryRun {
 		// A dry run stops before step 6. Nothing is snapshotted, nothing is mutated, no
 		// lockfile is written, and no hook of any kind runs — they are logged, not executed.
-		// Sources and packages are inspected read-only so the plan reflects reality.
+		// Sources, packages, and creates-guarded lifecycle hooks are inspected read-only so
+		// the plan reflects reality.
 		r.log().Info("dry run: stopping before any mutation", "operations", len(tx.Planned))
 		r.logPlan(tx)
 		if err := r.previewPackages(ctx, opts, resolved, result); err != nil {
 			return nil, err
 		}
+		result.HookPlans = r.previewLifecycleHooks(lifecycleHooks)
+		r.logLifecycleHooks(result.HookPlans)
 		return result, nil
 	}
 
@@ -270,7 +317,8 @@ func (r *Restorer) Restore(ctx context.Context, opts Options) (*Result, error) {
 		return nil, r.withSideEffectReport(tx, err)
 	}
 
-	// Step 10: package sources and packages, in a fixed provider order.
+	// Step 10: package sources and packages, in a fixed provider order, followed by profile
+	// post_packages hooks.
 	r.log().Info("step 10/14: configuring sources and installing packages")
 	installed, sources, err := r.installPackages(ctx, opts, resolved, tx)
 	result.Sources = sources
@@ -279,7 +327,18 @@ func (r *Restorer) Restore(ctx context.Context, opts Options) (*Result, error) {
 	}
 	result.Packages = installed
 
-	// Step 11: post-restore plugin hooks, after packages and before verification.
+	postPkgPlans, err := r.runLifecycleHooks(ctx, opts, manifest.HookStagePostPackages, lifecycleHooks, tx)
+	result.HookPlans = append(result.HookPlans, postPkgPlans...)
+	if err != nil {
+		return nil, r.rollbackAfter(tx, 10, err)
+	}
+
+	// Step 11: profile post_restore hooks, then post-restore plugins, before verification.
+	postRestorePlans, err := r.runLifecycleHooks(ctx, opts, manifest.HookStagePostRestore, lifecycleHooks, tx)
+	result.HookPlans = append(result.HookPlans, postRestorePlans...)
+	if err != nil {
+		return nil, r.rollbackAfter(tx, 11, err)
+	}
 	if err := r.runPlugins(ctx, opts, PostRestore, tx); err != nil {
 		return nil, r.rollbackAfter(tx, 11, err)
 	}
@@ -353,10 +412,214 @@ func (r *Restorer) newHandler(opts Options, identity string) *Handler {
 	h := NewHandler(opts.RepoDir, r.Paths)
 	h.Identity = identity
 	h.Confirm = r.Confirm
+	h.Headless = opts.Headless
+	if r.Lookup != nil {
+		h.Lookup = r.Lookup
+	}
 	if r.Hostname != "" {
 		h.Hostname = r.Hostname
 	}
 	return h
+}
+
+type plannedLifecycleHook struct {
+	stage   string
+	name    string
+	command []string
+	unless  []string
+	creates string
+	timeout time.Duration
+	enabled bool
+}
+
+// planLifecycleHooks parses and interpolates all profile-level hooks during planning so syntax
+// errors and unset environment variables fail before any snapshot or mutation. Binary LookPath
+// is intentionally deferred until execution because Step 10 may install the referenced command.
+func (r *Restorer) planLifecycleHooks(resolved *profile.Resolved) ([]plannedLifecycleHook, error) {
+	lookup := r.lookup()
+	stages := []struct {
+		stage string
+		hooks []manifest.ProfileHook
+	}{
+		{manifest.HookStagePostPackages, resolved.Hooks.PostPackages},
+		{manifest.HookStagePostRestore, resolved.Hooks.PostRestore},
+	}
+
+	var planned []plannedLifecycleHook
+	for _, st := range stages {
+		for _, hook := range st.hooks {
+			name := strings.TrimSpace(hook.Name)
+			item := plannedLifecycleHook{
+				stage:   st.stage,
+				name:    name,
+				timeout: hook.EffectiveTimeout(),
+				enabled: hook.IsEnabled(),
+			}
+			if !item.enabled {
+				planned = append(planned, item)
+				continue
+			}
+
+			argv, err := ExpandAndSplitWords(hook.Command, lookup)
+			if err != nil {
+				return nil, fmt.Errorf("profile hook %q (%s): %w", name, st.stage, err)
+			}
+			item.command = argv
+
+			if hook.Creates != "" {
+				expanded, err := paths.Interpolate(hook.Creates, lookup)
+				if err != nil {
+					return nil, fmt.Errorf("profile hook %q (%s) creates: %w", name, st.stage, err)
+				}
+				item.creates = r.Paths.Canonicalize(expanded)
+			}
+			if hook.Unless != "" {
+				unlessArgv, err := ExpandAndSplitWords(hook.Unless, lookup)
+				if err != nil {
+					return nil, fmt.Errorf("profile hook %q (%s) unless: %w", name, st.stage, err)
+				}
+				item.unless = unlessArgv
+			}
+			planned = append(planned, item)
+		}
+	}
+	return planned, nil
+}
+
+// previewLifecycleHooks evaluates profile hooks strictly read-only for --dry-run. Only creates
+// paths are statted; neither command nor unless is ever executed.
+func (r *Restorer) previewLifecycleHooks(planned []plannedLifecycleHook) []HookPlan {
+	out := make([]HookPlan, 0, len(planned))
+	for _, h := range planned {
+		p := HookPlan{
+			Stage:     h.stage,
+			Name:      h.name,
+			Command:   h.command,
+			Timeout:   h.timeout,
+			Creates:   h.creates,
+			HasUnless: len(h.unless) > 0,
+		}
+		switch {
+		case !h.enabled:
+			p.Skipped = true
+			p.Reason = "disabled in manifest"
+		case h.creates != "" && pathExists(h.creates):
+			p.Skipped = true
+			p.Reason = "creates path exists: " + h.creates
+		case len(h.unless) > 0:
+			p.Reason = "would run (unless guard not evaluated in dry-run)"
+		default:
+			p.Reason = "would run"
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func (r *Restorer) runLifecycleHooks(ctx context.Context, opts Options, stage string, planned []plannedLifecycleHook, tx *transaction.Transaction) ([]HookPlan, error) {
+	var plans []HookPlan
+	guard := r.guardRunner()
+
+	for _, h := range planned {
+		if h.stage != stage {
+			continue
+		}
+		p := HookPlan{
+			Stage:     h.stage,
+			Name:      h.name,
+			Command:   h.command,
+			Timeout:   h.timeout,
+			Creates:   h.creates,
+			HasUnless: len(h.unless) > 0,
+		}
+
+		if !h.enabled {
+			p.Skipped = true
+			p.Reason = "disabled in manifest"
+			plans = append(plans, p)
+			continue
+		}
+		if h.creates != "" && pathExists(h.creates) {
+			r.log().Info("skipping lifecycle hook: creates path already exists",
+				"stage", h.stage, "name", h.name, "creates", h.creates)
+			p.Skipped = true
+			p.Reason = "creates path exists: " + h.creates
+			plans = append(plans, p)
+			continue
+		}
+		if len(h.unless) > 0 {
+			skip, err := r.evalUnlessGuard(ctx, opts, guard, h)
+			if err != nil {
+				return plans, err
+			}
+			if skip {
+				r.log().Info("skipping lifecycle hook: unless guard succeeded",
+					"stage", h.stage, "name", h.name)
+				p.Skipped = true
+				p.Reason = "unless guard exited 0"
+				plans = append(plans, p)
+				continue
+			}
+		}
+
+		r.log().Info("running lifecycle hook",
+			"stage", h.stage, "name", h.name, "timeout", h.timeout.String())
+		op := transaction.HookOp{
+			Name:     h.name,
+			Stage:    h.stage,
+			Command:  h.command,
+			Timeout:  h.timeout,
+			RepoDir:  opts.RepoDir,
+			Profiles: opts.Profiles,
+			Headless: opts.Headless,
+		}
+		if err := tx.RunLifecycleHook(ctx, op); err != nil {
+			p.Reason = "failed"
+			plans = append(plans, p)
+			return plans, err
+		}
+		p.Reason = "ran"
+		plans = append(plans, p)
+	}
+	return plans, nil
+}
+
+func (r *Restorer) evalUnlessGuard(ctx context.Context, opts Options, guard GuardRunner, h plannedLifecycleHook) (bool, error) {
+	guardTimeout := min(h.timeout, defaultGuardTimeout)
+	guardCtx, cancel := context.WithTimeout(ctx, guardTimeout)
+	defer cancel()
+
+	err := guard(guardCtx, h.unless, opts.RepoDir, opts.Headless)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(guardCtx.Err(), context.DeadlineExceeded) {
+		return false, fmt.Errorf("%w: hook %q (%s) unless guard timed out after %s",
+			transaction.ErrHookFailed, h.name, h.stage, guardTimeout)
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	// Non-zero exit or missing binary means the guard condition is not met, so the hook runs.
+	return false, nil
+}
+
+func pathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+func (r *Restorer) logLifecycleHooks(plans []HookPlan) {
+	for _, p := range plans {
+		if p.Skipped {
+			r.log().Info("dry run: would skip lifecycle hook",
+				"stage", p.Stage, "name", p.Name, "reason", p.Reason)
+			continue
+		}
+		r.log().Info("dry run: would run lifecycle hook",
+			"stage", p.Stage, "name", p.Name, "command", p.Command,
+			"timeout", p.Timeout.String(), "reason", p.Reason)
+	}
 }
 
 // planAll plans every asset and secret. The item order is fixed up front and results are written
@@ -751,7 +1014,11 @@ func (r *Restorer) withSideEffectReport(tx *transaction.Transaction, cause error
 		// `systemctl restart` has no inverse, and this is the user's only record of what survived.
 		msg += "\nThese hooks already ran and were NOT reversed; review them if they had lasting effects:"
 		for _, h := range tx.ExecutedHooks {
-			msg += fmt.Sprintf("\n  - %s (%s): %v [%s]", h.AssetID, h.Stage, h.Command, h.Result)
+			if h.Timeout != "" {
+				msg += fmt.Sprintf("\n  - %s (%s): %v [%s, timeout %s]", h.Label(), h.Stage, h.Command, h.Result, h.Timeout)
+			} else {
+				msg += fmt.Sprintf("\n  - %s (%s): %v [%s]", h.Label(), h.Stage, h.Command, h.Result)
+			}
 		}
 	}
 	if len(tx.ExternalChanges) > 0 {

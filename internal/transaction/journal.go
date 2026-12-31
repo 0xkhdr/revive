@@ -49,15 +49,32 @@ type RollbackEntry struct {
 // This field does not exist in the Python journal format. It is additive: a Python-written
 // journal simply lacks it, and the Python reader ignores it, so the contract holds both ways.
 type ExecutedHook struct {
-	AssetID string   `json:"asset_id"`
+	AssetID string   `json:"asset_id,omitempty"`
+	Name    string   `json:"name,omitempty"`
 	Stage   string   `json:"stage"`
 	Command []string `json:"command"`
+	Timeout string   `json:"timeout,omitempty"`
 	Started float64  `json:"started"`
-	Result  string   `json:"result"` // ok | failed | timeout
+	Result  string   `json:"result"` // running | ok | failed | timeout
+}
+
+// Label returns a human-readable identifier for the executed hook.
+func (h ExecutedHook) Label() string {
+	switch {
+	case h.AssetID != "" && h.Name != "":
+		return h.AssetID + "/" + h.Name
+	case h.AssetID != "":
+		return h.AssetID
+	case h.Name != "":
+		return h.Name
+	default:
+		return "hook"
+	}
 }
 
 // Hook results.
 const (
+	HookRunning  = "running"
 	HookOK       = "ok"
 	HookFailed   = "failed"
 	HookTimedOut = "timeout"

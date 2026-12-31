@@ -192,6 +192,23 @@ func (e *Env) runRestore(cmd *cobra.Command, args []string) error {
 			}
 		}
 	}
+	if len(res.HookPlans) > 0 {
+		if res.DryRun {
+			e.heading("Planned hooks")
+		} else {
+			e.heading("Lifecycle hooks")
+		}
+		for _, h := range res.HookPlans {
+			switch {
+			case h.Skipped:
+				e.item("[%s] %s (skipped): %s", h.Stage, h.Name, h.Reason)
+			case res.DryRun:
+				e.item("[%s] %s (%s, timeout %s)", h.Stage, h.Name, h.Reason, h.Timeout)
+			default:
+				e.item("[%s] %s (%s, timeout %s)", h.Stage, h.Name, h.Reason, h.Timeout)
+			}
+		}
+	}
 	if res.LockfilePath != "" {
 		e.item("lockfile:    %s", res.LockfilePath)
 	}

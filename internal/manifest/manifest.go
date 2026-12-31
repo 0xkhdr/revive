@@ -102,10 +102,11 @@ func (s StringOrSlice) MarshalJSON() ([]byte, error) {
 	return json.Marshal(s.Values)
 }
 
-// Hook is one entry in an asset's pre or post hook list. Exactly one field may be set.
+// Hook is one entry in an asset's or secret's pre or post hook list.
 type Hook struct {
 	Command string `json:"command,omitempty"`
 	Plugin  string `json:"plugin,omitempty"`
+	Timeout string `json:"timeout,omitempty"`
 }
 
 // Hooks are the per-asset lifecycle hooks. They are planned during planning and executed inside
@@ -139,6 +140,7 @@ type Secret struct {
 	Permissions string        `json:"permissions,omitempty"`
 	Owner       *string       `json:"owner,omitempty"`
 	Encrypted   bool          `json:"encrypted,omitempty"`
+	Hooks       Hooks         `json:"hooks,omitempty"`
 }
 
 // Asset renders the secret as an Asset for the engine, which treats both uniformly.
@@ -157,6 +159,7 @@ func (s Secret) Asset() Asset {
 		// recognizes a target rv itself last wrote.
 		ConflictStrategy: ConflictPrompt,
 		Encrypted:        true,
+		Hooks:            s.Hooks,
 	}
 }
 
@@ -244,14 +247,15 @@ func (r ProfileRef[T]) MarshalJSON() ([]byte, error) {
 	return json.Marshal(r.ID)
 }
 
-// Profile names a subset of assets, secrets, repositories and package groups, optionally
-// extending others.
+// Profile names a subset of assets, secrets, repositories, package groups, and lifecycle hooks,
+// optionally extending others.
 type Profile struct {
 	Extends      []string             `json:"extends,omitempty"`
 	Assets       []ProfileRef[Asset]  `json:"assets,omitempty"`
 	Secrets      []ProfileRef[Secret] `json:"secrets,omitempty"`
 	Repositories Repositories         `json:"repositories,omitempty"`
 	Packages     []string             `json:"packages,omitempty"`
+	Hooks        ProfileHooks         `json:"hooks,omitempty"`
 }
 
 // BackupRetention bounds how many transaction snapshots survive, and for how long.

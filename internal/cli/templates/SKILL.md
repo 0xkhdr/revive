@@ -34,20 +34,30 @@ After editing the manifest, an asset, template, or encrypted secret, run `doctor
 rv --headless restore <profile> --dry-run --non-interactive
 ```
 
-A dry run does not change targets, create snapshots, run hooks, or write the lockfile. A real
-restore changes the machine and can run package managers, hooks, and plugins; run it only when the
-user explicitly asks to apply the change. Do not use `--no-plugins` or `--force-packages` unless
-diagnosing the corresponding subsystem. Treat a non-interactive prompt conflict as a finding; do
-not weaken its conflict strategy merely to make validation pass.
+A dry run does not change targets, create snapshots, fetch remote keys/repos, run hooks, or write
+the lockfile or package cache; it previews declared package sources and packages read-only. A real
+restore changes the machine and can configure system package repositories and run package managers,
+hooks, and plugins; run it only when the user explicitly asks to apply the change. Under
+`--headless`, configuring system-level repositories (APT, DNF, or `--system` Flatpak remotes)
+requires root or passwordless `sudo` (`sudo -n true`) and fails fast otherwise. Do not use
+`--no-plugins` or `--force-packages` unless diagnosing the corresponding subsystem. Treat a
+non-interactive prompt conflict as a finding; do not weaken its conflict strategy merely to make
+validation pass.
 
 If Revive reports an incomplete transaction, stop normal operations and ask before running
 `rv recover`; do not delete journals or backups manually. Recovery changes machine state, and
-rollback cannot reverse hook, plugin, package-manager, service, or network side effects.
+rollback cannot reverse hook, plugin, package-repository, package-manager, service, or network side
+effects.
 
-## Manifest and secrets
+## Manifest, repositories, and secrets
 
 - Keep asset sources inside the repository and targets in `manifest.yaml`; use machine overrides
   only for genuine host differences.
+- Declare third-party package sources (APT repositories and GPG keys, Flatpak remotes and optional
+  `remote:ref` entries, Homebrew taps, DNF `.repo` URLs or COPR projects) under `repositories:`
+  (root, per-profile, or `machine/{hostname}.yaml`) instead of per-asset shell hooks. Remote URLs
+  must use `https://`, APT keyrings must live under `/etc/apt/keyrings/` or `/usr/share/keyrings/`,
+  and dynamic values may use `{codename}`, `{distro}`, `{version_id}`, and `{arch}`.
 - Preserve strict schema types, quoted permission modes such as `"0644"`, profile inheritance, and
   `${VAR}` / `${VAR:-default}` target syntax.
 - Never print, commit, or stage plaintext secrets or age identities. Commit only encrypted `.age`

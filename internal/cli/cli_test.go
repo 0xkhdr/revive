@@ -356,12 +356,19 @@ func TestRestoreDryRunSaysSo(t *testing.T) {
 	target := filepath.Join(h.work, "out.conf")
 	h.write("assets/conf", "content\n")
 	h.write("manifest.yaml", fmt.Sprintf(
-		"version: 2\nassets: [{id: conf, type: copy, source: assets/conf, target: %s}]\nprofiles: {base: {assets: [conf]}}\n",
+		"version: 2\nassets: [{id: conf, type: copy, source: assets/conf, target: %s}]\n"+
+			"repositories:\n  brew:\n    - tap: hashicorp/tap\n"+
+			"packages:\n  brew: [terraform]\n"+
+			"profiles: {base: {assets: [conf], packages: [brew]}}\n",
 		target))
 
 	out, err := h.run("restore", "base", "--dry-run")
 	require.NoError(t, err)
 	require.Contains(t, out, "nothing was changed")
+	require.Contains(t, out, "Package sources")
+	require.Contains(t, out, "hashicorp/tap")
+	require.Contains(t, out, "Planned packages")
+	require.Contains(t, out, "terraform")
 	require.NoFileExists(t, target)
 }
 

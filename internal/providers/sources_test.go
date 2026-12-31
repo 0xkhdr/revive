@@ -207,9 +207,9 @@ func TestAptChecksumAndFingerprintAndHTTPSGuards(t *testing.T) {
 		runner := newFakeRunner("apt-get", "dpkg")
 		d, _ := testDeps(runner, filepath.Join(t.TempDir(), "cache.json"))
 		d.Platform = linuxUbuntuPlatform(t)
-		client := srv.Client()
+		client := *srv.Client()
 		client.CheckRedirect = defaultHTTPSClient().CheckRedirect
-		d.HTTPClient = client
+		d.HTTPClient = &client
 		d.EUID = func() int { return 0 }
 		d.RootDir = t.TempDir()
 
@@ -486,6 +486,140 @@ func TestDnfEnsureRepoURLAndCopr(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, rep2.Changes)
 	require.False(t, runner.ran("dnf copr enable -y pgdev/ghostty"))
+
+	// Dry-run and disabled repo coverage.
+	disabled := false
+	dryRepos := manifest.Repositories{
+		Dnf: []manifest.DnfRepository{
+			{Name: "fresh-url", RepoURL: srv.URL + "/fresh.repo"},
+			{Name: "fresh-copr", Copr: "owner/proj"},
+			{Name: "off", Copr: "owner/off", Enabled: &disabled},
+		},
+	}
+	dryRep, err := dp.EnsureSources(context.Background(), dryRepos, SourceOptions{DryRun: true})
+	require.NoError(t, err)
+	require.Len(t, dryRep.Statuses, 3)
+	require.False(t, dryRep.Statuses[0].Present)
+	require.False(t, dryRep.Statuses[1].Present)
+	require.True(t, dryRep.Statuses[2].Skipped)
+	require.NoFileExists(t, filepath.Join(rootDir, "etc/yum.repos.d/fresh-url.repo"))
+
+	// Checksum mismatch on on-disk .repo triggers drift detection in CheckSources.
+	badSum := manifest.Repositories{
+		Dnf: []manifest.DnfRepository{
+			{Name: "docker-ce", RepoURL: srv.URL + "/docker-ce.repo", RepoSHA256: strings.Repeat("f", 64)},
+		},
+	}
+	chk, err := dp.CheckSources(context.Background(), badSum)
+	require.NoError(t, err)
+	require.False(t, chk.Statuses[0].Present)
+	require.Contains(t, chk.Statuses[0].Reason, "checksum mismatch")
+}
+
+func TestSourceProvidersUnavailableAndEdgeBranches(t *testing.T) {
+	t.Parallel()
+	empty := newFakeRunner()
+	d, _ := testDeps(empty, filepath.Join(t.TempDir(), "cache.json"))
+	d.Platform = &platform.Detector{GOOS: "darwin", GOARCH: "arm64"}
+	d.RootDir = t.TempDir()
+
+	// Unavailable managers skip gracefully during EnsureSources.
+	aptRep, err := NewApt(d).(SourceProvider).EnsureSources(context.Background(), manifest.Repositories{
+		Apt: []manifest.AptRepository{{Name: "docker", URI: "https://example.com", Suites: []string{"{codename}"}, Components: []string{"stable"}}},
+	}, SourceOptions{})
+	require.NoError(t, err)
+	require.True(t, aptRep.Statuses[0].Skipped)
+
+	// Dry-run on unavailable host with unresolvable template var skips cleanly.
+	aptDry, err := NewApt(d).(SourceProvider).EnsureSources(context.Background(), manifest.Repositories{
+		Apt: []manifest.AptRepository{{Name: "docker", URI: "https://example.com", Suites: []string{"{codename}"}, Components: []string{"stable"}}},
+	}, SourceOptions{DryRun: true})
+	require.NoError(t, err)
+	require.True(t, aptDry.Statuses[0].Skipped)
+
+	fpRep, err := NewFlatpak(d).(SourceProvider).EnsureSources(context.Background(), manifest.Repositories{
+		Flatpak: []manifest.FlatpakRemote{{Name: "flathub", URL: "https://dl.flathub.org/repo/flathub.flatpakrepo"}},
+	}, SourceOptions{})
+	require.NoError(t, err)
+	require.True(t, fpRep.Statuses[0].Skipped)
+
+	brewRep, err := NewBrew(d).(SourceProvider).EnsureSources(context.Background(), manifest.Repositories{
+		Brew: []manifest.BrewTap{{Tap: "hashicorp/tap"}},
+	}, SourceOptions{})
+	require.NoError(t, err)
+	require.True(t, brewRep.Statuses[0].Skipped)
+
+	dnfRep, err := NewDnf(d).(SourceProvider).EnsureSources(context.Background(), manifest.Repositories{
+		Dnf: []manifest.DnfRepository{{Name: "x", Copr: "a/b"}},
+	}, SourceOptions{})
+	require.NoError(t, err)
+	require.True(t, dnfRep.Statuses[0].Skipped)
+
+	// Disabled APT repo on fresh host skips cleanly; missing pre-existing keyring fails clearly.
+	linuxRunner := newFakeRunner("apt-get", "dpkg")
+	dLinux, _ := testDeps(linuxRunner, filepath.Join(t.TempDir(), "cache.json"))
+	dLinux.Platform = linuxUbuntuPlatform(t)
+	dLinux.EUID = func() int { return 0 }
+	dLinux.RootDir = t.TempDir()
+
+	disabled := false
+	disRep, err := NewApt(dLinux).(SourceProvider).EnsureSources(context.Background(), manifest.Repositories{
+		Apt: []manifest.AptRepository{{Name: "off", URI: "https://example.com", Suites: []string{"noble"}, Components: []string{"main"}, Enabled: &disabled}},
+	}, SourceOptions{})
+	require.NoError(t, err)
+	require.True(t, disRep.Statuses[0].Skipped)
+
+	_, err = NewApt(dLinux).(SourceProvider).EnsureSources(context.Background(), manifest.Repositories{
+		Apt: []manifest.AptRepository{{Name: "localkey", URI: "https://example.com", Suites: []string{"noble"}, Components: []string{"main"}, Keyring: "/etc/apt/keyrings/missing.asc"}},
+	}, SourceOptions{})
+	require.ErrorIs(t, err, ErrProvider)
+	require.Contains(t, err.Error(), "does not exist")
+
+	// Flatpak resolvePackageSpec across single, multi-same-scope, multi-mixed-scope, and unknown remote.
+	fp := NewFlatpak(dLinux).(*flatpakProvider)
+	sc, rem, ref := fp.resolvePackageSpec("org.app.One", []manifest.FlatpakRemote{{Name: "flathub", Scope: "user"}})
+	require.Equal(t, []string{"user", "flathub", "org.app.One"}, []string{sc, rem, ref})
+	sc, rem, ref = fp.resolvePackageSpec("org.app.One", []manifest.FlatpakRemote{
+		{Name: "a", Scope: "user"}, {Name: "b", Scope: "user"},
+	})
+	require.Equal(t, []string{"user", "", "org.app.One"}, []string{sc, rem, ref})
+	sc, rem, ref = fp.resolvePackageSpec("org.app.One", []manifest.FlatpakRemote{
+		{Name: "a", Scope: "user"}, {Name: "b", Scope: "system"},
+	})
+	require.Equal(t, []string{"", "", "org.app.One"}, []string{sc, rem, ref})
+	sc, rem, ref = fp.resolvePackageSpec("other:org.app.One", []manifest.FlatpakRemote{{Name: "flathub", Scope: "user"}})
+	require.Equal(t, []string{"", "other", "org.app.One"}, []string{sc, rem, ref})
+
+	// GPG fingerprint mismatch and missing gpg error branches.
+	require.ErrorIs(t, verifyGPGFingerprint(context.Background(), newFakeRunner(), []byte("k"), "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"), ErrProvider)
+	_, err = dearmorGPGKey(context.Background(), newFakeRunner(), []byte("k"))
+	require.ErrorIs(t, err, ErrProvider)
+
+	mismatchRunner := &scriptRunner{
+		available: map[string]bool{"gpg": true},
+		fn: func([]string) ([]byte, error) {
+			return []byte("fpr:::::::::0000000000000000000000000000000000000000:\n"), nil
+		},
+	}
+	err = verifyGPGFingerprint(context.Background(), mismatchRunner, []byte("k"), "9DC858229FC7DD38854AE2D88D81803C0EBFCD88")
+	require.ErrorIs(t, err, ErrProvider)
+	require.Contains(t, err.Error(), "does not match expected fingerprint")
+
+	// fetchHTTPS rejects non-HTTPS, non-200, and empty responses.
+	badSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/404" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(badSrv.Close)
+	_, err = fetchHTTPS(context.Background(), badSrv.Client(), "http://example.com/key", "")
+	require.ErrorIs(t, err, ErrProvider)
+	_, err = fetchHTTPS(context.Background(), badSrv.Client(), badSrv.URL+"/404", "")
+	require.ErrorIs(t, err, ErrProvider)
+	_, err = fetchHTTPS(context.Background(), badSrv.Client(), badSrv.URL+"/empty", "")
+	require.ErrorIs(t, err, ErrProvider)
 }
 
 // scriptRunner lets a test inspect dynamic arguments (such as temp paths passed to gpg).

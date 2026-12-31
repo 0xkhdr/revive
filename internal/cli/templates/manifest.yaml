@@ -14,6 +14,10 @@ assets:
 # age-encrypted files. These always land at mode 0600.
 secrets: []
 
+# Optional third-party package repositories, remotes, and taps configured before packages.
+# Supported providers: apt, flatpak, brew, dnf (HTTPS URLs only).
+repositories: {}
+
 # Packages, by manager. A profile pulls in a whole group by name.
 packages:
   brew: []

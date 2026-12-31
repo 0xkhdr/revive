@@ -59,6 +59,11 @@ profiles:
 	require.True(t, m.Repositories.Dnf[0].IsEnabled())
 	require.Equal(t, "@group/ghostty", m.Repositories.Dnf[1].Copr)
 
+	require.True(t, m.Repositories.HasAny())
+	require.False(t, (Repositories{}).HasAny())
+	require.Equal(t, 0, m.Repositories.CountFor("snap"))
+	require.Equal(t, "user", (FlatpakRemote{}).EffectiveScope())
+
 	remote, ref, ok := ParseFlatpakRef("flathub:org.mozilla.firefox")
 	require.True(t, ok)
 	require.Equal(t, "flathub", remote)
@@ -183,6 +188,68 @@ func TestRepositoriesValidationRejectsInvalidSpecs(t *testing.T) {
 		"dnf http repo_url": {
 			yaml:    "repositories:\n  dnf:\n    - {name: x, repo_url: http://example.com/x.repo}\n",
 			wantMsg: "https://",
+		},
+		"dnf sha256 without repo_url": {
+			yaml:    "repositories:\n  dnf:\n    - {name: x, copr: a/b, repo_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}\n",
+			wantMsg: "repo_sha256 requires repo_url",
+		},
+		"dnf bad sha256": {
+			yaml:    "repositories:\n  dnf:\n    - {name: x, repo_url: https://example.com/x.repo, repo_sha256: bad}\n",
+			wantMsg: "64 hex",
+		},
+		"dnf duplicate name": {
+			yaml: "repositories:\n  dnf:\n" +
+				"    - {name: x, copr: a/b}\n" +
+				"    - {name: x, copr: c/d}\n",
+			wantMsg: "duplicate repository name",
+		},
+		"brew duplicate tap": {
+			yaml: "repositories:\n  brew:\n" +
+				"    - {tap: Owner/Repo}\n" +
+				"    - {tap: owner/repo}\n",
+			wantMsg: "duplicate tap",
+		},
+		"brew template in url": {
+			yaml:    "repositories:\n  brew:\n    - {tap: a/b, url: 'https://example.com/{codename}'}\n",
+			wantMsg: "does not support template",
+		},
+		"flatpak duplicate remote": {
+			yaml: "repositories:\n  flatpak:\n" +
+				"    - {name: flathub, url: https://a.example.com/a.flatpakrepo}\n" +
+				"    - {name: flathub, url: https://b.example.com/b.flatpakrepo}\n",
+			wantMsg: "duplicate remote name",
+		},
+		"flatpak empty package": {
+			yaml:    "packages:\n  flatpak: ['   ']\n",
+			wantMsg: "must not be empty",
+		},
+		"flatpak bad ref": {
+			yaml:    "packages:\n  flatpak: ['flathub:-bad']\n",
+			wantMsg: "invalid package ref",
+		},
+		"apt keyring relative": {
+			yaml:    "repositories:\n  apt:\n    - {name: x, uri: https://example.com, suites: [noble], components: [main], keyring: etc/apt/keyrings/x.asc}\n",
+			wantMsg: "must be absolute",
+		},
+		"apt url whitespace": {
+			yaml:    "repositories:\n  apt:\n    - {name: x, uri: 'https://example.com/ bad', suites: [noble], components: [main]}\n",
+			wantMsg: "whitespace",
+		},
+		"apt url missing host": {
+			yaml:    "repositories:\n  apt:\n    - {name: x, uri: 'https:///path', suites: [noble], components: [main]}\n",
+			wantMsg: "must include a host",
+		},
+		"apt sha256 without key": {
+			yaml:    "repositories:\n  apt:\n    - {name: x, uri: https://example.com, suites: [noble], components: [main], key_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}\n",
+			wantMsg: "requires key_url or keyring",
+		},
+		"apt fingerprint without key": {
+			yaml:    "repositories:\n  apt:\n    - {name: x, uri: https://example.com, suites: [noble], components: [main], key_fingerprint: 9DC858229FC7DD38854AE2D88D81803C0EBFCD88}\n",
+			wantMsg: "requires key_url or keyring",
+		},
+		"apt component with template": {
+			yaml:    "repositories:\n  apt:\n    - {name: x, uri: https://example.com, suites: [noble], components: ['{codename}']}\n",
+			wantMsg: "template variables are not supported",
 		},
 		"profile inline repository invalid": {
 			yaml:    "profiles:\n  work:\n    repositories:\n      brew:\n        - {tap: bad}\n",

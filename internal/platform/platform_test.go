@@ -160,6 +160,21 @@ func TestOSReleaseAndArchHelpers(t *testing.T) {
 	require.Equal(t, "arm64", dm.AptArch())
 	require.Equal(t, "aarch64", dm.RPMArch())
 
+	// Cover remaining arch mappings and default fallback.
+	for goarch, want := range map[string][2]string{
+		"386":     {"i386", "i686"},
+		"arm":     {"armhf", "armv7hl"},
+		"ppc64le": {"ppc64el", "ppc64le"},
+		"s390x":   {"s390x", "s390x"},
+		"riscv64": {"riscv64", "riscv64"},
+		"mips64":  {"mips64", "mips64"},
+	} {
+		da := &Detector{GOARCH: goarch}
+		require.Equal(t, want[0], da.AptArch(), goarch)
+		require.Equal(t, want[1], da.RPMArch(), goarch)
+	}
+	require.NotEmpty(t, (&Detector{}).Arch())
+
 	// ManagerAppliesToOS separates Linux-only managers from cross-platform ones.
 	mac := &Detector{GOOS: "darwin"}
 	require.False(t, mac.ManagerAppliesToOS("apt"))

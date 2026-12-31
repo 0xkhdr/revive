@@ -250,3 +250,43 @@ profiles:
 	require.NoError(t, readErr)
 	require.Equal(t, "original config\n", string(got))
 }
+
+func TestDryRunPreviewCoversSkippedOSDockerAndNode(t *testing.T) {
+	t.Parallel()
+	w := newWorkspace(t)
+	w.manifest(`
+version: 2
+repositories:
+  apt:
+    - name: docker
+      uri: https://download.docker.com/linux/ubuntu
+      suites: ["{codename}"]
+      components: [stable]
+packages:
+  apt: [docker-ce]
+  docker:
+    images: ["redis:7"]
+  node:
+    version: "20"
+profiles:
+  shared:
+    packages: [apt, docker, node]
+`)
+	w.runner.Path["docker"] = true
+	w.runner.Fail["docker image inspect redis:7"] = errors.New("missing")
+
+	r := w.restorer()
+	r.Platform = &platform.Detector{GOOS: "darwin", GOARCH: "arm64"}
+	r.RootDir = t.TempDir()
+
+	opts := w.opts("shared")
+	opts.DryRun = true
+	res, err := r.Restore(context.Background(), opts)
+	require.NoError(t, err)
+	require.Len(t, res.Sources, 1)
+	require.True(t, res.Sources[0].Skipped)
+	require.Len(t, res.PackagePlans, 2)
+	require.True(t, res.PackagePlans[0].Skipped)
+	require.Equal(t, "docker", res.PackagePlans[1].Group)
+	require.Equal(t, []string{"redis:7"}, res.PackagePlans[1].ToInstall)
+}

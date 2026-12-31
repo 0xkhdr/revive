@@ -6,7 +6,7 @@ matches what you are doing.
 ## Use Revive
 
 - [Operations](Operations.md): install, restore, back up, manage secrets, recover, and automate.
-- [Manifest reference](Manifest.md): configure assets, templates, repositories, packages, profiles, and machines.
+- [Manifest reference](Manifest.md): configure assets, templates, secrets, repositories, packages, profiles, hooks, and machines.
 
 ## Develop Revive
 

@@ -40,6 +40,8 @@ profiles:
     assets: [example_zshrc]
     secrets: []
     packages: []
+    # Optional lifecycle hooks (`post_packages`, `post_restore`) with timeout and creates/unless guards.
+    hooks: {}
 
 # Per-host overrides layered on top of a resolved profile.
 machine_overrides:

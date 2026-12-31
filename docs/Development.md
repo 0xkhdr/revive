@@ -16,9 +16,10 @@ suite before handoff. Release builds are defined by `.goreleaser.yaml`.
 ## Runtime
 
 `rv restore` loads and validates the manifest, resolves profiles and the machine override, plans
-assets, snapshots targets, runs hooks and mutations, installs packages, verifies results, and
-commits the journal and lockfile. Planning and dry-run are read-only. A failure after the snapshot
-restores managed filesystem state; external process effects cannot be rolled back.
+assets, snapshots targets, runs asset/secret hooks and mutations, installs packages, runs profile
+lifecycle hooks and post-restore plugins, verifies results, and commits the journal and lockfile.
+Planning and dry-run are read-only. A failure after the snapshot restores managed filesystem state;
+external process effects cannot be rolled back.
 
 The main ownership boundaries are:
 

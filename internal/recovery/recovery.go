@@ -145,3 +145,12 @@ func (inc Incomplete) ExecutedHooks() []transaction.ExecutedHook {
 	}
 	return inc.Journal.ExecutedHooks
 }
+
+// ExternalChanges returns non-reversible external mutations (such as configured package
+// repositories, keyrings, remotes, or taps) recorded in the journal.
+func (inc Incomplete) ExternalChanges() []transaction.ExternalChange {
+	if inc.Journal == nil {
+		return nil
+	}
+	return inc.Journal.ExternalChanges
+}

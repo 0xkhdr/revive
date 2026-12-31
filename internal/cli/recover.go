@@ -79,19 +79,27 @@ func (e *Env) runRecover(cmd *cobra.Command) error {
 	return nil
 }
 
-// reportHooks prints what a rollback could not undo. Rollback restores files exactly, but
-// `systemctl restart` has no inverse, and this is the user's only record of what survived.
+// reportHooks prints what a rollback could not undo: both executed hooks and non-reversible
+// external package repository changes.
 func (e *Env) reportHooks(inc recovery.Incomplete) {
 	hooks := inc.ExecutedHooks()
-	if len(hooks) == 0 {
-		return
+	if len(hooks) > 0 {
+		e.line("")
+		e.line("These hooks already ran and were NOT reversed:")
+		for _, h := range hooks {
+			e.item("%s (%s): %v [%s]", h.AssetID, h.Stage, h.Command, h.Result)
+		}
+		e.line("Review them if they had lasting effects.")
 	}
-	e.line("")
-	e.line("These hooks already ran and were NOT reversed:")
-	for _, h := range hooks {
-		e.item("%s (%s): %v [%s]", h.AssetID, h.Stage, h.Command, h.Result)
+	changes := inc.ExternalChanges()
+	if len(changes) > 0 {
+		e.line("")
+		e.line("These external package repository changes were already applied and were NOT reversed:")
+		for _, c := range changes {
+			e.item("[%s] %s (%s)", c.Provider, c.Action, c.Target)
+		}
+		e.line("Review them if they need manual cleanup.")
 	}
-	e.line("Review them if they had lasting effects.")
 }
 
 func (e *Env) recovery() *recovery.Manager {

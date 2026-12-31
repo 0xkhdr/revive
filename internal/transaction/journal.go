@@ -63,13 +63,24 @@ const (
 	HookTimedOut = "timeout"
 )
 
+// ExternalChange records a non-reversible external mutation (such as configuring a package
+// repository, GPG keyring, Flatpak remote, or Homebrew tap) that rollback cannot undo.
+// Additive to the Python journal format, matching ExecutedHooks.
+type ExternalChange struct {
+	Provider string  `json:"provider"`
+	Target   string  `json:"target"`
+	Action   string  `json:"action"`
+	Started  float64 `json:"started"`
+}
+
 // Journal is the on-disk record of a transaction, written before any mutation.
 type Journal struct {
-	TxID          string          `json:"tx_id"`
-	Timestamp     float64         `json:"timestamp"`
-	Status        string          `json:"status"`
-	Entries       []RollbackEntry `json:"entries"`
-	ExecutedHooks []ExecutedHook  `json:"executed_hooks,omitempty"`
+	TxID            string           `json:"tx_id"`
+	Timestamp       float64          `json:"timestamp"`
+	Status          string           `json:"status"`
+	Entries         []RollbackEntry  `json:"entries"`
+	ExecutedHooks   []ExecutedHook   `json:"executed_hooks,omitempty"`
+	ExternalChanges []ExternalChange `json:"external_changes,omitempty"`
 }
 
 // LoadJournal reads a journal file.

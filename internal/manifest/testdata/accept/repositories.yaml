@@ -1,0 +1,35 @@
+version: 2
+
+repositories:
+  apt:
+    - name: docker
+      uri: https://download.docker.com/linux/{distro}
+      suites: ["{codename}"]
+      components: [stable]
+      architectures: ["{arch}"]
+      key_url: https://download.docker.com/linux/{distro}/gpg
+      keyring: /etc/apt/keyrings/docker.asc
+  flatpak:
+    - name: flathub
+      url: https://dl.flathub.org/repo/flathub.flatpakrepo
+      scope: user
+      default: true
+  brew:
+    - tap: homebrew/cask-fonts
+  dnf:
+    - name: docker-ce
+      repo_url: https://download.docker.com/linux/fedora/docker-ce.repo
+    - name: ghostty
+      copr: pgdev/ghostty
+
+packages:
+  apt: [docker-ce]
+  flatpak:
+    - org.gimp.GIMP
+    - flathub:com.spotify.Client
+  brew: [fzf]
+  dnf: [docker-ce, ghostty]
+
+profiles:
+  base:
+    packages: [apt, flatpak, brew, dnf]

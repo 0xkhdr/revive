@@ -52,6 +52,7 @@ func (e *Env) restorer() *engine.Restorer {
 		Log:          e.logger(),
 		Now:          e.now,
 		Runner:       e.Runner,
+		Platform:     e.platform(),
 		Hostname:     e.Hostname,
 		Scrubber:     e.scrubber(),
 		RequireClean: e.recovery().EnsureClean,
@@ -137,6 +138,7 @@ func (e *Env) runRestore(cmd *cobra.Command, args []string) error {
 		Profiles:      names,
 		Identity:      identity,
 		DryRun:        dryRun,
+		Headless:      e.Headless,
 		NoPlugins:     noPlugins,
 		Sequential:    sequential,
 		ForcePackages: forcePackages,
@@ -158,6 +160,37 @@ func (e *Env) runRestore(cmd *cobra.Command, args []string) error {
 	e.item("packages:    %d", res.Packages)
 	if len(res.Skipped) > 0 {
 		e.item("skipped:     %s", strings.Join(res.Skipped, ", "))
+	}
+	if len(res.Sources) > 0 {
+		e.heading("Package sources")
+		for _, s := range res.Sources {
+			state := "present"
+			switch {
+			case s.Skipped:
+				state = "skipped"
+			case s.Changed:
+				state = "configured"
+			case !s.Present && res.DryRun:
+				state = "would add"
+			case !s.Present:
+				state = "missing"
+			}
+			e.item("[%s] %s (%s): %s", s.Provider, s.Name, state, s.Reason)
+		}
+	}
+	if res.DryRun && len(res.PackagePlans) > 0 {
+		e.heading("Planned packages")
+		for _, p := range res.PackagePlans {
+			switch {
+			case p.Skipped:
+				e.item("[%s] skipped: %s", p.Group, p.Reason)
+			case len(p.ToInstall) == 0:
+				e.item("[%s] all %d package(s) already installed", p.Group, len(p.AlreadyInstalled))
+			default:
+				e.item("[%s] would install: %s (%d already installed)",
+					p.Group, strings.Join(p.ToInstall, ", "), len(p.AlreadyInstalled))
+			}
+		}
 	}
 	if res.LockfilePath != "" {
 		e.item("lockfile:    %s", res.LockfilePath)

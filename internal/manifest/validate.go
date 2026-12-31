@@ -46,6 +46,13 @@ func (m *Manifest) Validate() error {
 		seen[s.ID] = "secret"
 	}
 
+	if err := m.Repositories.Validate(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := ValidateFlatpakPackages(m.Packages.Flatpak); err != nil {
+		errs = append(errs, err)
+	}
+
 	for name, p := range m.Profiles {
 		for i := range p.Assets {
 			if inline := p.Assets[i].Inline; inline != nil {
@@ -60,6 +67,9 @@ func (m *Manifest) Validate() error {
 					errs = append(errs, fmt.Errorf("profile %q: %w", name, err))
 				}
 			}
+		}
+		if err := p.Repositories.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("profile %q: %w", name, err))
 		}
 		for _, group := range p.Packages {
 			if _, ok := m.Packages.List(group); !ok && group != "docker" && group != "node" {

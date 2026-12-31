@@ -31,6 +31,7 @@ func (e *Env) runDoctor(cmd *cobra.Command, args []string) error {
 		Profiles:     profiles(cmd, args),
 		Paths:        e.Paths,
 		Platform:     e.platform(),
+		Runner:       e.Runner,
 		Hostname:     e.Hostname,
 	}
 	report := d.Run()

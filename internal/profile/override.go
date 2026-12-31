@@ -19,9 +19,10 @@ var ErrOverride = errors.New("machine override")
 
 // Override is the subset of the manifest a machine/<hostname>.yaml file may set.
 type Override struct {
-	Assets   []manifest.Asset   `json:"assets,omitempty"`
-	Secrets  []manifest.Secret  `json:"secrets,omitempty"`
-	Packages *manifest.Packages `json:"packages,omitempty"`
+	Assets       []manifest.Asset       `json:"assets,omitempty"`
+	Secrets      []manifest.Secret      `json:"secrets,omitempty"`
+	Repositories *manifest.Repositories `json:"repositories,omitempty"`
+	Packages     *manifest.Packages     `json:"packages,omitempty"`
 }
 
 // OverridePath resolves the configured override path pattern for a hostname. It returns "" when
@@ -70,9 +71,21 @@ func ApplyOverrides(m *manifest.Manifest, r *Resolved, repoDir, hostname string)
 		}
 		r.PutSecret(o.Secrets[i])
 	}
+	if o.Repositories != nil {
+		if err := o.Repositories.Validate(); err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrOverride, path, err)
+		}
+		r.PutRepositories(*o.Repositories)
+	}
 	if o.Packages != nil {
+		if err := manifest.ValidateFlatpakPackages(o.Packages.Flatpak); err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrOverride, path, err)
+		}
 		for _, group := range manifest.ListNames {
 			pkgs, _ := o.Packages.List(group)
+			if len(pkgs) > 0 {
+				r.SeedRepositories(group, m.Repositories)
+			}
 			r.AddPackages(group, pkgs...)
 		}
 		r.AddDockerImages(o.Packages.Docker.Images...)

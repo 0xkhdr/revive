@@ -1,0 +1,14 @@
+version: 2
+
+repositories:
+  apt:
+    - name: traversal
+      uri: https://example.com/apt
+      suites: [stable]
+      components: [main]
+      key_url: https://example.com/gpg
+      keyring: /etc/apt/keyrings/../../etc/shadow.asc
+
+profiles:
+  base:
+    packages: [apt]

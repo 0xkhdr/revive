@@ -15,16 +15,21 @@ the user's XDG directories. Packages under `internal/` are not a Go library API.
 4. Validate commands and targets; snapshot existing targets and persist the journal.
 5. Run `pre-restore` plugins.
 6. Execute each target: delete, pre-hook, atomic write/symlink, permissions/owner, post-hook.
-7. Install missing packages in deterministic provider order.
+7. For each active package manager in deterministic order (skipping managers that do not apply to
+   the current OS), configure declared package sources (`repositories`) idempotently, then install
+   missing packages.
 8. Run `post-restore` plugins and verify target existence and permissions.
 9. Atomically write the lockfile, commit the journal, then optionally prune old snapshots.
 
-Planning is read-only and may run concurrently. `--dry-run` stops before snapshots and hooks.
-`--preview` uses the drift engine instead of the restore planner.
+Planning is read-only and may run concurrently. `--dry-run` stops before snapshots and hooks,
+previewing declared package sources and missing packages read-only without network fetches or disk
+writes. `--preview` uses the drift engine instead of the restore planner.
 
 Rollback restores filesystem state from the journal snapshot. It cannot undo side effects from a
-hook, plugin, package manager, service restart, network request, or external process. Such actions
-must be idempotent and safe when the surrounding file transaction later rolls back.
+hook, plugin, package manager, external repository/source configuration, service restart, network
+request, or external process. Such actions must be idempotent and safe when the surrounding file
+transaction later rolls back; both executed hooks and external repository mutations are recorded
+in the journal so failure and `rv recover` reports surface them clearly.
 
 ## Package ownership
 
@@ -37,7 +42,7 @@ must be idempotent and safe when the surrounding file transaction later rolls ba
 | `internal/transaction`, `internal/recovery` | Locking, atomic mutation, journals, rollback and pruning. |
 | `internal/status`, `internal/doctor` | Read-only drift, diff and diagnostics. |
 | `internal/crypto`, `internal/scrub`, `internal/permissions` | age operations, redaction and POSIX modes. |
-| `internal/providers` | Package-manager adapters and installation cache. |
+| `internal/providers` | Package-manager adapters, `SourceProvider` repository setup, and installation cache. |
 | `internal/plugins` | Plugin discovery, protocol, timeout and process-group cleanup. |
 | `internal/paths`, `internal/platform`, `internal/workspace` | Runtime paths, host detection and workspace registry. |
 | `internal/lockfile`, `internal/logging`, `internal/watcher` | Confirmed state, audit output and change watching. |
@@ -78,5 +83,10 @@ implementation.
 - Plugins are trusted executable code. Timeouts, process-group termination, proxy variables, and
   permission environment variables are guardrails, not kernel confinement. `allowed_paths` is
   advisory and disabling `network` does not block raw sockets. Review plugins like any executable.
-- Package providers never add `sudo`. Run with only the privileges required by the selected
-  package manager and targets.
+- Package install commands never add `sudo`. System-level repository/source setup (writing
+  `/etc/apt/keyrings/`, `/etc/apt/sources.list.d/`, `/etc/yum.repos.d/`, `apt-get update`,
+  `flatpak remote-add --system`, or `dnf copr enable`) runs directly as root when `euid == 0`, and
+  otherwise uses explicit `sudo` argv (or `sudo -n` after probing `sudo -n true` under
+  `--headless`, failing fast without prompting when unavailable). Remote repository URLs and GPG
+  keys require `https://` (including redirects), enforce a response size cap, never invoke a
+  shell, and restrict APT keyrings to `/etc/apt/keyrings/` or `/usr/share/keyrings/`.

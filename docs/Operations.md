@@ -26,9 +26,11 @@ $ rv restore base --dry-run
 $ rv restore base
 ```
 
-`doctor` checks configuration and host prerequisites without mutation. `status` reports drift;
-`diff` shows content changes. `restore --dry-run` validates the real plan but creates no snapshot,
-runs no hook, and writes no lockfile. Review before a first restore or any overwrite strategy.
+`doctor` checks configuration, declared package sources (`package_source`), and host prerequisites
+without mutation. `status` reports drift; `diff` shows content changes. `restore --dry-run`
+validates the real plan and previews which package sources and packages are already present versus
+would be added, while creating no snapshot, fetching nothing over HTTP, running no hook, and
+writing no lockfile or package cache. Review before a first restore or any overwrite strategy.
 
 Use `rv backup base --dry-run` before pulling edited machine files into the repository. Template
 assets are skipped because rendered output cannot be reversed into source. Review and commit the
@@ -86,8 +88,9 @@ $ rv recover --auto
 ```
 
 Rollback restores snapshotted files. Discard keeps current files and clears the recovery record;
-choose it only after inspecting the state. The recovery report lists hooks that ran because their
-external effects cannot be reversed.
+choose it only after inspecting the state. The recovery report lists both hooks that ran and
+external package repository changes (keyrings, `.sources`/`.repo` files, Flatpak remotes, Brew
+taps) because their external effects cannot be reversed.
 
 Prune snapshots safely:
 
@@ -101,7 +104,11 @@ Normal successful restores apply manifest retention automatically.
 ## Headless and CI use
 
 `--headless` disables color and prompting. It never guesses an answer. Define conflict strategies
-that are safe for the job and use structured output where available:
+that are safe for the job and use structured output where available. When a restore needs elevated
+privileges to configure system package repositories (such as `/etc/apt/sources.list.d`,
+`/etc/yum.repos.d`, `apt-get update`, or `--system` Flatpak remotes), `--headless` verifies
+non-interactive elevation via `sudo -n true` and fails immediately if passwordless `sudo` (or
+root) is unavailable:
 
 ```console
 $ rv --headless doctor --json

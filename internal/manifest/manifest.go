@@ -244,12 +244,14 @@ func (r ProfileRef[T]) MarshalJSON() ([]byte, error) {
 	return json.Marshal(r.ID)
 }
 
-// Profile names a subset of assets, secrets and package groups, optionally extending others.
+// Profile names a subset of assets, secrets, repositories and package groups, optionally
+// extending others.
 type Profile struct {
-	Extends  []string             `json:"extends,omitempty"`
-	Assets   []ProfileRef[Asset]  `json:"assets,omitempty"`
-	Secrets  []ProfileRef[Secret] `json:"secrets,omitempty"`
-	Packages []string             `json:"packages,omitempty"`
+	Extends      []string             `json:"extends,omitempty"`
+	Assets       []ProfileRef[Asset]  `json:"assets,omitempty"`
+	Secrets      []ProfileRef[Secret] `json:"secrets,omitempty"`
+	Repositories Repositories         `json:"repositories,omitempty"`
+	Packages     []string             `json:"packages,omitempty"`
 }
 
 // BackupRetention bounds how many transaction snapshots survive, and for how long.
@@ -269,6 +271,7 @@ type Manifest struct {
 	Version          *int               `json:"version,omitempty"`
 	Assets           []Asset            `json:"assets,omitempty"`
 	Secrets          []Secret           `json:"secrets,omitempty"`
+	Repositories     Repositories       `json:"repositories,omitempty"`
 	Packages         Packages           `json:"packages,omitempty"`
 	Profiles         map[string]Profile `json:"profiles,omitempty"`
 	MachineOverrides MachineOverrides   `json:"machine_overrides,omitempty"`

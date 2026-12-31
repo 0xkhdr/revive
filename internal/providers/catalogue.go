@@ -22,7 +22,7 @@ func NewApt(d Deps) Provider {
 	b.commands = func(missing []string) [][]string {
 		return singleCommand([]string{"apt-get", "install", "-y"}, missing)
 	}
-	return b
+	return &aptProvider{base: b}
 }
 
 // NewBrew builds the Homebrew provider.
@@ -34,7 +34,7 @@ func NewBrew(d Deps) Provider {
 	b.commands = func(missing []string) [][]string {
 		return singleCommand([]string{"brew", "install"}, missing)
 	}
-	return b
+	return &brewProvider{base: b}
 }
 
 // NewPacman builds the Arch provider.
@@ -58,7 +58,7 @@ func NewDnf(d Deps) Provider {
 	b.commands = func(missing []string) [][]string {
 		return singleCommand([]string{"dnf", "install", "-y"}, missing)
 	}
-	return b
+	return &dnfProvider{base: b}
 }
 
 // NewFlatpak builds the Flatpak provider, which installs one ref at a time.
@@ -72,7 +72,7 @@ func NewFlatpak(d Deps) Provider {
 			return []string{"flatpak", "install", "-y", ref}
 		})
 	}
-	return b
+	return &flatpakProvider{base: b}
 }
 
 // NewSnap builds the Snap provider, which installs one package at a time.

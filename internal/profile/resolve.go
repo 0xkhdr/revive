@@ -24,6 +24,7 @@ var (
 type Resolved struct {
 	Assets       map[string]manifest.Asset
 	Secrets      map[string]manifest.Secret
+	Repositories manifest.Repositories
 	Packages     map[string][]string // provider name -> package names
 	DockerImages []string
 	Node         manifest.NodeConfig
@@ -87,6 +88,95 @@ func (r *Resolved) AddDockerImages(images ...string) {
 	}
 }
 
+// SeedRepositories adds global repositories for one provider group without overwriting
+// entries that a profile or override already customized.
+func (r *Resolved) SeedRepositories(group string, repos manifest.Repositories) {
+	switch group {
+	case "apt":
+		for _, repo := range repos.Apt {
+			if !slices.ContainsFunc(r.Repositories.Apt, func(existing manifest.AptRepository) bool {
+				return existing.Name == repo.Name
+			}) {
+				r.Repositories.Apt = append(r.Repositories.Apt, repo)
+			}
+		}
+	case "flatpak":
+		for _, remote := range repos.Flatpak {
+			if !slices.ContainsFunc(r.Repositories.Flatpak, func(existing manifest.FlatpakRemote) bool {
+				return existing.Name == remote.Name
+			}) {
+				r.Repositories.Flatpak = append(r.Repositories.Flatpak, remote)
+			}
+		}
+	case "brew":
+		for _, tap := range repos.Brew {
+			if !slices.ContainsFunc(r.Repositories.Brew, func(existing manifest.BrewTap) bool {
+				return strings.EqualFold(existing.Tap, tap.Tap)
+			}) {
+				r.Repositories.Brew = append(r.Repositories.Brew, tap)
+			}
+		}
+	case "dnf":
+		for _, repo := range repos.Dnf {
+			if !slices.ContainsFunc(r.Repositories.Dnf, func(existing manifest.DnfRepository) bool {
+				return existing.Name == repo.Name
+			}) {
+				r.Repositories.Dnf = append(r.Repositories.Dnf, repo)
+			}
+		}
+	}
+}
+
+// PutRepositories merges repositories last-write-wins by provider-specific identity (name or
+// case-insensitive brew tap), preserving first-seen order when replacing an existing entry.
+func (r *Resolved) PutRepositories(repos manifest.Repositories) {
+	for _, repo := range repos.Apt {
+		idx := slices.IndexFunc(r.Repositories.Apt, func(existing manifest.AptRepository) bool {
+			return existing.Name == repo.Name
+		})
+		if idx >= 0 {
+			r.Repositories.Apt[idx] = repo
+		} else {
+			r.Repositories.Apt = append(r.Repositories.Apt, repo)
+		}
+	}
+	for _, remote := range repos.Flatpak {
+		if remote.Default {
+			for i := range r.Repositories.Flatpak {
+				r.Repositories.Flatpak[i].Default = false
+			}
+		}
+		idx := slices.IndexFunc(r.Repositories.Flatpak, func(existing manifest.FlatpakRemote) bool {
+			return existing.Name == remote.Name
+		})
+		if idx >= 0 {
+			r.Repositories.Flatpak[idx] = remote
+		} else {
+			r.Repositories.Flatpak = append(r.Repositories.Flatpak, remote)
+		}
+	}
+	for _, tap := range repos.Brew {
+		idx := slices.IndexFunc(r.Repositories.Brew, func(existing manifest.BrewTap) bool {
+			return strings.EqualFold(existing.Tap, tap.Tap)
+		})
+		if idx >= 0 {
+			r.Repositories.Brew[idx] = tap
+		} else {
+			r.Repositories.Brew = append(r.Repositories.Brew, tap)
+		}
+	}
+	for _, repo := range repos.Dnf {
+		idx := slices.IndexFunc(r.Repositories.Dnf, func(existing manifest.DnfRepository) bool {
+			return existing.Name == repo.Name
+		})
+		if idx >= 0 {
+			r.Repositories.Dnf[idx] = repo
+		} else {
+			r.Repositories.Dnf = append(r.Repositories.Dnf, repo)
+		}
+	}
+}
+
 // ParseNames splits profile arguments. `-p base -p work` and `-p base,work` are equivalent, and
 // both normalize to the same list.
 func ParseNames(args ...string) []string {
@@ -136,6 +226,7 @@ func merge(dst, src *Resolved) {
 	for _, id := range src.secretOrder {
 		dst.PutSecret(src.Secrets[id])
 	}
+	dst.PutRepositories(src.Repositories)
 	for group, pkgs := range src.Packages {
 		dst.AddPackages(group, pkgs...)
 	}
@@ -219,8 +310,12 @@ func resolveRecursive(m *manifest.Manifest, name string, out *Resolved, visited 
 			if !ok {
 				return fmt.Errorf("%w: package group %q referenced by profile %q", ErrNotFound, group, name)
 			}
+			out.SeedRepositories(group, m.Repositories)
 			out.AddPackages(group, pkgs...)
 		}
 	}
+
+	// 5. Profile-level repositories override inherited and global entries by name.
+	out.PutRepositories(p.Repositories)
 	return nil
 }

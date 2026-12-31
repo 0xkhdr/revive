@@ -1,0 +1,12 @@
+version: 2
+
+repositories:
+  apt:
+    - name: insecure
+      uri: http://example.com/apt
+      suites: [stable]
+      components: [main]
+
+profiles:
+  base:
+    packages: [apt]

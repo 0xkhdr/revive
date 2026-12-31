@@ -50,6 +50,34 @@ func (b *base) IsInstalled(ctx context.Context, pkg string) (bool, error) {
 	return b.installed(ctx, pkg)
 }
 
+// PlanPackages reports which packages are already installed and which are missing without
+// mutating the host or the on-disk package cache.
+func (b *base) PlanPackages(ctx context.Context, pkgs []string, opts InstallOptions) (installed, missing []string, err error) {
+	for _, pkg := range pkgs {
+		if opts.UseCache && b.deps.Cache.IsInstalled(b.name, pkg) {
+			installed = append(installed, pkg)
+			continue
+		}
+		if !b.IsAvailable() {
+			missing = append(missing, pkg)
+			continue
+		}
+		ok, checkErr := b.IsInstalled(ctx, pkg)
+		if checkErr != nil {
+			return nil, nil, checkErr
+		}
+		if ok {
+			installed = append(installed, pkg)
+			if !opts.DryRun {
+				b.deps.Cache.MarkInstalled(b.name, pkg)
+			}
+			continue
+		}
+		missing = append(missing, pkg)
+	}
+	return installed, missing, nil
+}
+
 // FilterMissing returns the packages that still need installing, consulting the cache first.
 func (b *base) FilterMissing(ctx context.Context, pkgs []string, useCache bool) ([]string, error) {
 	var missing []string

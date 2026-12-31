@@ -138,3 +138,36 @@ func TestDefaultDetectorWorks(t *testing.T) {
 	require.True(t, Default.HasTool("sh"), "sh exists on every supported platform")
 	require.False(t, Default.HasTool("rv-definitely-not-a-real-binary"))
 }
+
+func TestOSReleaseAndArchHelpers(t *testing.T) {
+	t.Parallel()
+	ubuntu := filepath.Join(t.TempDir(), "os-release")
+	require.NoError(t, os.WriteFile(ubuntu, []byte(
+		"ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n"), 0o644))
+	d := &Detector{GOOS: "linux", GOARCH: "amd64", OSRelease: ubuntu}
+	require.Equal(t, "ubuntu", d.Distro())
+	require.Equal(t, "24.04", d.VersionID())
+	require.Equal(t, "noble", d.Codename())
+	require.Equal(t, "amd64", d.AptArch())
+	require.Equal(t, "x86_64", d.RPMArch())
+
+	// Ubuntu derivatives set UBUNTU_CODENAME, which takes precedence over VERSION_CODENAME.
+	mint := filepath.Join(t.TempDir(), "os-release")
+	require.NoError(t, os.WriteFile(mint, []byte(
+		"ID=linuxmint\nVERSION_CODENAME=wilma\nUBUNTU_CODENAME=noble\n"), 0o644))
+	dm := &Detector{GOOS: "linux", GOARCH: "arm64", OSRelease: mint}
+	require.Equal(t, "noble", dm.Codename())
+	require.Equal(t, "arm64", dm.AptArch())
+	require.Equal(t, "aarch64", dm.RPMArch())
+
+	// ManagerAppliesToOS separates Linux-only managers from cross-platform ones.
+	mac := &Detector{GOOS: "darwin"}
+	require.False(t, mac.ManagerAppliesToOS("apt"))
+	require.False(t, mac.ManagerAppliesToOS("dnf"))
+	require.False(t, mac.ManagerAppliesToOS("flatpak"))
+	require.True(t, mac.ManagerAppliesToOS("brew"))
+	require.True(t, mac.ManagerAppliesToOS("cargo"))
+	require.True(t, d.ManagerAppliesToOS("apt"))
+	require.True(t, d.ManagerAppliesToOS("dnf"))
+	require.True(t, d.ManagerAppliesToOS("flatpak"))
+}

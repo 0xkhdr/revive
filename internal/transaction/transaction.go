@@ -57,6 +57,7 @@ type Transaction struct {
 	Planned           []Operation
 	RenderedChecksums map[string]string
 	ExecutedHooks     []ExecutedHook
+	ExternalChanges   []ExternalChange
 
 	journalPath string
 	backupDir   string
@@ -101,11 +102,29 @@ func (t *Transaction) BackupDir() string { return t.backupDir }
 // Journal renders the current state as the on-disk journal structure.
 func (t *Transaction) Journal() *Journal {
 	return &Journal{
-		TxID:          t.TxID,
-		Timestamp:     float64(t.Timestamp.UnixNano()) / float64(time.Second),
-		Status:        t.Status,
-		Entries:       t.Entries,
-		ExecutedHooks: t.ExecutedHooks,
+		TxID:            t.TxID,
+		Timestamp:       float64(t.Timestamp.UnixNano()) / float64(time.Second),
+		Status:          t.Status,
+		Entries:         t.Entries,
+		ExecutedHooks:   t.ExecutedHooks,
+		ExternalChanges: t.ExternalChanges,
+	}
+}
+
+// RecordExternalChange appends a non-reversible external change (such as a configured package
+// repository or remote) and persists the journal when already snapshotted so recovery reports
+// it even after a hard crash.
+func (t *Transaction) RecordExternalChange(provider, target, action string) {
+	t.ExternalChanges = append(t.ExternalChanges, ExternalChange{
+		Provider: provider,
+		Target:   target,
+		Action:   action,
+		Started:  float64(t.now().UnixNano()) / float64(time.Second),
+	})
+	if t.Status != StatusPending {
+		if err := t.flush(); err != nil {
+			t.log.Warn("persisting external change to journal", "error", err)
+		}
 	}
 }
 

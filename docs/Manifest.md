@@ -126,22 +126,100 @@ helper = osxkeychain
 
 Run `rv doctor` after editing templates; it reports syntax that Go `text/template` cannot execute.
 
-## Packages and profiles
+## Packages, repositories, and profiles
 
 Flat package groups: `brew`, `apt`, `flatpak`, `snap`, `pacman`, `dnf`, `nix`, `cargo`, and `pip`.
 Structured groups are `docker.images` and `node.version`/`node.version_file`; explicit Node
 `version` wins. Profiles reference group names, not individual package names.
 
+### Package repositories (`repositories`)
+
+Third-party package repositories, remotes, and taps are declared in the optional `repositories`
+section at the manifest root, inside a profile, or in `machine/{hostname}.yaml`. During restore,
+each manager ensures its declared sources **before** installing packages for that manager.
+
+```yaml
+repositories:
+  apt:
+    - name: docker
+      uri: https://download.docker.com/linux/{distro}
+      suites: ["{codename}"]
+      components: [stable]
+      architectures: ["{arch}"]
+      key_url: https://download.docker.com/linux/{distro}/gpg
+      keyring: /etc/apt/keyrings/docker.asc
+      # Optional integrity checks:
+      # key_sha256: "<64-hex-sha256>"
+      # key_fingerprint: "9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88"
+
+  flatpak:
+    - name: flathub
+      url: https://dl.flathub.org/repo/flathub.flatpakrepo
+      scope: user
+      default: true
+    - name: corp-hub
+      url: https://flatpak.example.com/corp.flatpakrepo
+      scope: system
+
+  brew:
+    - tap: homebrew/cask-fonts
+    - tap: hashicorp/tap
+      url: https://github.com/hashicorp/homebrew-tap
+
+  dnf:
+    - name: docker-ce
+      repo_url: https://download.docker.com/linux/fedora/docker-ce.repo
+    - name: ghostty
+      copr: pgdev/ghostty
+
+packages:
+  apt: [docker-ce, docker-ce-cli, containerd.io]
+  flatpak:
+    - org.gimp.GIMP                  # uses the default remote (flathub)
+    - corp-hub:com.example.Internal  # explicit remote:ref selection
+  brew: [terraform]
+  dnf: [docker-ce, ghostty]
+```
+
+Supported providers and rules:
+
+- **APT (`repositories.apt`)**: writes DEB822 entries to `/etc/apt/sources.list.d/<name>.sources`
+  with `Signed-By`. Fields: `name`, `uri`, `suites`, `components` (required); `types` (defaults
+  to `[deb]`, values `deb` or `deb-src`), `architectures`, `key_url`, `keyring` (defaults to
+  `/etc/apt/keyrings/<name>.asc` when `key_url` is set; must be clean, absolute, end in `.asc` or
+  `.gpg`, and stay under `/etc/apt/keyrings/` or `/usr/share/keyrings/`), `key_sha256`,
+  `key_fingerprint`, `enabled` (defaults to `true`). Armored keys written to `.gpg` are dearmored
+  with `gpg --batch --yes --dearmor`; `.asc` keyrings need no `gpg` binary. When any APT source
+  changes, `rv` runs a single `apt-get update` before installing APT packages.
+- **Flatpak (`repositories.flatpak`)**: `name` and `url` (required), `scope` (`user` default, or
+  `system`), and `default` (`bool`, at most one per block). Entries in `packages.flatpak` may be
+  bare refs (`org.gimp.GIMP`) or `remote:ref` (`corp-hub:com.example.Internal`).
+- **Homebrew (`repositories.brew`)**: `tap` (`owner/repo`, required) and optional `url`
+  (`https://...`). Never uses `sudo`.
+- **DNF (`repositories.dnf`)**: `name` (required), plus exactly one of `repo_url` (`https://...`,
+  written to `/etc/yum.repos.d/<name>.repo`, with optional `repo_sha256`) or `copr`
+  (`owner/project` or `@group/project`), and optional `enabled` (defaults to `true`).
+
+All remote URLs must use `https://`. Supported template variables inside repository URLs, APT
+suites, and APT architectures are `{codename}`, `{distro}`, `{version_id}`, and `{arch}`
+(resolved from `/etc/os-release` and the host architecture). Unknown variables fail validation at
+load time.
+
+### Profiles
+
 Profiles may reference global asset/secret IDs or contain inline definitions. Parents resolve
-before children; a child replaces an inherited item with the same ID. Multiple requested profiles
-merge in command-line order. Package entries are deduplicated while preserving order. Cycles and
-unknown references are errors.
+before children; a child replaces an inherited item with the same ID. Top-level
+`repositories.<group>` entries are automatically included whenever a profile selects `<group>` in
+`packages`; profile-level `repositories` override inherited or global entries by name (or
+case-insensitive tap for `brew`). Multiple requested profiles merge in command-line order.
+Package entries are deduplicated while preserving order. Cycles and unknown references are errors.
 
 ## Machine overrides
 
 Overrides default to `machine/{hostname}.yaml`; a missing file is normal. The file may contain only
-`assets`, `secrets`, and `packages`. Assets and secrets replace resolved items by ID. Package lists
-append, while Node settings overwrite.
+`assets`, `secrets`, `repositories`, and `packages`. Assets, secrets, and repositories replace
+resolved items by ID/name (and `enabled: false` can disable an inherited APT/DNF repo on a single
+host). Package lists append, while Node settings overwrite.
 
 Use overrides for genuine host differences. Keep portable values in `.env` and profiles; this
 keeps the shared manifest reviewable.

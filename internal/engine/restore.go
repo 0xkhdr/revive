@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"runtime"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/0xkhdr/revive/internal/manifest"
 	"github.com/0xkhdr/revive/internal/paths"
 	"github.com/0xkhdr/revive/internal/permissions"
+	"github.com/0xkhdr/revive/internal/platform"
 	"github.com/0xkhdr/revive/internal/profile"
 	"github.com/0xkhdr/revive/internal/providers"
 	"github.com/0xkhdr/revive/internal/scrub"
@@ -63,10 +65,20 @@ type Options struct {
 	Identity     string
 
 	DryRun        bool
+	Headless      bool
 	NoPlugins     bool
 	Sequential    bool
 	ForcePackages bool
 	Prune         bool
+}
+
+// PackagePlan summarizes what would happen for one package manager during --dry-run.
+type PackagePlan struct {
+	Group            string
+	AlreadyInstalled []string
+	ToInstall        []string
+	Skipped          bool
+	Reason           string
 }
 
 // Result summarizes a completed restore.
@@ -77,6 +89,8 @@ type Result struct {
 	Secrets      int
 	Skipped      []string
 	Packages     int
+	Sources      []providers.SourceStatus
+	PackagePlans []PackagePlan
 	LockfilePath string
 	DryRun       bool
 }
@@ -84,13 +98,17 @@ type Result struct {
 // Restorer drives the fourteen-step apply order. Every seam it needs is a field, so a test can
 // run a whole restore inside t.TempDir() without touching the machine.
 type Restorer struct {
-	Paths    paths.Config
-	Log      *slog.Logger
-	Now      func() time.Time
-	Runner   providers.Runner
-	Hostname string
-	Confirm  Confirm
-	Scrubber *scrub.Scrubber
+	Paths      paths.Config
+	Log        *slog.Logger
+	Now        func() time.Time
+	Runner     providers.Runner
+	Platform   *platform.Detector
+	HTTPClient *http.Client
+	EUID       func() int
+	RootDir    string
+	Hostname   string
+	Confirm    Confirm
+	Scrubber   *scrub.Scrubber
 
 	// Plugins is nil until stage 12 supplies one; nil means no plugins.
 	Plugins PluginRunner
@@ -100,6 +118,13 @@ type Restorer struct {
 	// Restoring on top of one would snapshot the broken state as the pre-state, destroying the
 	// ability to get back to the original. [DIVERGE]
 	RequireClean func() error
+}
+
+func (r *Restorer) platform() *platform.Detector {
+	if r.Platform != nil {
+		return r.Platform
+	}
+	return platform.Default
 }
 
 func (r *Restorer) log() *slog.Logger {
@@ -215,8 +240,12 @@ func (r *Restorer) Restore(ctx context.Context, opts Options) (*Result, error) {
 	if opts.DryRun {
 		// A dry run stops before step 6. Nothing is snapshotted, nothing is mutated, no
 		// lockfile is written, and no hook of any kind runs — they are logged, not executed.
+		// Sources and packages are inspected read-only so the plan reflects reality.
 		r.log().Info("dry run: stopping before any mutation", "operations", len(tx.Planned))
 		r.logPlan(tx)
+		if err := r.previewPackages(ctx, opts, resolved, result); err != nil {
+			return nil, err
+		}
 		return result, nil
 	}
 
@@ -238,12 +267,13 @@ func (r *Restorer) Restore(ctx context.Context, opts Options) (*Result, error) {
 	// hooks interleaved around their own asset.
 	r.log().Info("steps 7-9/14: applying files")
 	if err := tx.Execute(ctx); err != nil {
-		return nil, r.withHookReport(tx, err)
+		return nil, r.withSideEffectReport(tx, err)
 	}
 
-	// Step 10: packages, in a fixed provider order.
-	r.log().Info("step 10/14: installing packages")
-	installed, err := r.installPackages(ctx, opts, resolved)
+	// Step 10: package sources and packages, in a fixed provider order.
+	r.log().Info("step 10/14: configuring sources and installing packages")
+	installed, sources, err := r.installPackages(ctx, opts, resolved, tx)
+	result.Sources = sources
 	if err != nil {
 		return nil, r.rollbackAfter(tx, 10, err)
 	}
@@ -257,7 +287,7 @@ func (r *Restorer) Restore(ctx context.Context, opts Options) (*Result, error) {
 	// Step 12: verify every target exists with the mode the plan claimed.
 	r.log().Info("step 12/14: verifying")
 	if err := tx.Verify(); err != nil {
-		return nil, r.withHookReport(tx, err)
+		return nil, r.withSideEffectReport(tx, err)
 	}
 
 	// Step 13: record the confirmed good state.
@@ -375,40 +405,190 @@ func (r *Restorer) planAll(ctx context.Context, h *Handler, resolved *profile.Re
 	return plans, nil
 }
 
-// installPackages walks the providers with non-empty lists, in the fixed order.
-func (r *Restorer) installPackages(ctx context.Context, opts Options, resolved *profile.Resolved) (int, error) {
+func (r *Restorer) providerDeps(cache *providers.Cache) providers.Deps {
+	return providers.Deps{
+		Runner:     r.Runner,
+		Cache:      cache,
+		Log:        r.log(),
+		Now:        r.now,
+		Platform:   r.platform(),
+		HTTPClient: r.HTTPClient,
+		EUID:       r.EUID,
+		RootDir:    r.RootDir,
+	}
+}
+
+// previewPackages performs a strictly read-only inspection of declared sources and packages
+// for --dry-run. It never mutates the machine, never fetches remote files, and never writes
+// the package cache.
+func (r *Restorer) previewPackages(ctx context.Context, opts Options, resolved *profile.Resolved, result *Result) error {
+	var cache *providers.Cache
+	if !opts.ForcePackages {
+		cache = providers.NewCache(r.Paths.PackageCache, r.now)
+	}
+	registry := providers.NewRegistry(r.providerDeps(cache), opts.RepoDir, r.Paths.Home)
+	installOpts := providers.InstallOptions{
+		DryRun:       true,
+		UseCache:     !opts.ForcePackages,
+		Headless:     opts.Headless,
+		Repositories: resolved.Repositories,
+	}
+	sourceOpts := providers.SourceOptions{DryRun: true, Headless: opts.Headless}
+	detector := r.platform()
+
+	for _, entry := range registry.Ordered() {
+		pkgs := resolved.Packages[entry.Group]
+		hasSources := resolved.Repositories.CountFor(entry.Group) > 0
+		if !hasSources && len(pkgs) == 0 {
+			continue
+		}
+
+		applies := detector.ManagerAppliesToOS(entry.Group) || entry.Provider.IsAvailable()
+		if !applies {
+			reason := fmt.Sprintf("%s does not apply to %s", entry.Group, detector.OS())
+			if hasSources {
+				if sp, ok := entry.Provider.(providers.SourceProvider); ok {
+					rep, err := sp.EnsureSources(ctx, resolved.Repositories, sourceOpts)
+					if err == nil && rep != nil {
+						for i := range rep.Statuses {
+							rep.Statuses[i].Skipped = true
+							rep.Statuses[i].Reason = reason
+						}
+						result.Sources = append(result.Sources, rep.Statuses...)
+					}
+				}
+			}
+			if len(pkgs) > 0 {
+				result.PackagePlans = append(result.PackagePlans, PackagePlan{
+					Group:   entry.Group,
+					Skipped: true,
+					Reason:  reason,
+				})
+			}
+			continue
+		}
+
+		if hasSources {
+			if sp, ok := entry.Provider.(providers.SourceProvider); ok {
+				rep, err := sp.EnsureSources(ctx, resolved.Repositories, sourceOpts)
+				if err != nil {
+					return err
+				}
+				if rep != nil {
+					result.Sources = append(result.Sources, rep.Statuses...)
+				}
+			}
+		}
+
+		if len(pkgs) > 0 {
+			if planner, ok := entry.Provider.(providers.PackagePlanner); ok {
+				installed, missing, err := planner.PlanPackages(ctx, pkgs, installOpts)
+				if err != nil {
+					return err
+				}
+				result.PackagePlans = append(result.PackagePlans, PackagePlan{
+					Group:            entry.Group,
+					AlreadyInstalled: installed,
+					ToInstall:        missing,
+				})
+				result.Packages += len(missing)
+			}
+		}
+	}
+
+	if len(resolved.DockerImages) > 0 {
+		if planner, ok := registry.Docker().(providers.PackagePlanner); ok {
+			installed, missing, err := planner.PlanPackages(ctx, resolved.DockerImages, installOpts)
+			if err != nil {
+				return err
+			}
+			result.PackagePlans = append(result.PackagePlans, PackagePlan{
+				Group:            "docker",
+				AlreadyInstalled: installed,
+				ToInstall:        missing,
+			})
+			result.Packages += len(missing)
+		}
+	}
+	if resolved.Node.Version != "" || resolved.Node.VersionFile != "" {
+		if err := registry.Node().InstallVersion(ctx,
+			resolved.Node.Version, resolved.Node.VersionFile, installOpts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// installPackages configures declared sources before installing packages for each provider,
+// in the fixed provider order.
+func (r *Restorer) installPackages(ctx context.Context, opts Options, resolved *profile.Resolved, tx *transaction.Transaction) (int, []providers.SourceStatus, error) {
 	cache := providers.NewCache(r.Paths.PackageCache, r.now)
 	if opts.ForcePackages {
 		if err := cache.InvalidateAll(); err != nil {
 			r.log().Warn("invalidating package cache", "error", err)
 		}
 	}
-	deps := providers.Deps{Runner: r.Runner, Cache: cache, Log: r.log(), Now: r.now}
-	registry := providers.NewRegistry(deps, opts.RepoDir, r.Paths.Home)
-	installOpts := providers.InstallOptions{DryRun: opts.DryRun, UseCache: !opts.ForcePackages}
+	registry := providers.NewRegistry(r.providerDeps(cache), opts.RepoDir, r.Paths.Home)
+	installOpts := providers.InstallOptions{
+		DryRun:       opts.DryRun,
+		UseCache:     !opts.ForcePackages,
+		Headless:     opts.Headless,
+		Repositories: resolved.Repositories,
+	}
+	sourceOpts := providers.SourceOptions{DryRun: opts.DryRun, Headless: opts.Headless}
+	detector := r.platform()
 
 	count := 0
+	var allSources []providers.SourceStatus
 	for _, entry := range registry.Ordered() {
 		pkgs := resolved.Packages[entry.Group]
+		hasSources := resolved.Repositories.CountFor(entry.Group) > 0
+		if !hasSources && len(pkgs) == 0 {
+			continue
+		}
+
+		// Skip gracefully when a manager does not apply to this OS and is absent on PATH
+		// (for example, apt/flatpak/dnf declarations in a shared manifest restored on macOS).
+		if !detector.ManagerAppliesToOS(entry.Group) && !entry.Provider.IsAvailable() {
+			r.log().Warn("skipping package manager not applicable to this OS",
+				"provider", entry.Group, "os", detector.OS())
+			continue
+		}
+
+		if hasSources {
+			if sp, ok := entry.Provider.(providers.SourceProvider); ok {
+				rep, err := sp.EnsureSources(ctx, resolved.Repositories, sourceOpts)
+				if rep != nil {
+					allSources = append(allSources, rep.Statuses...)
+					for _, c := range rep.Changes {
+						tx.RecordExternalChange(c.Provider, c.Target, c.Action)
+					}
+				}
+				if err != nil {
+					return count, allSources, err
+				}
+			}
+		}
+
 		if len(pkgs) == 0 {
 			continue
 		}
 		if err := entry.Provider.Install(ctx, pkgs, installOpts); err != nil {
-			return count, err
+			return count, allSources, err
 		}
 		count += len(pkgs)
 	}
 
 	if len(resolved.DockerImages) > 0 {
 		if err := registry.Docker().Install(ctx, resolved.DockerImages, installOpts); err != nil {
-			return count, err
+			return count, allSources, err
 		}
 		count += len(resolved.DockerImages)
 	}
 	if resolved.Node.Version != "" || resolved.Node.VersionFile != "" {
 		if err := registry.Node().InstallVersion(ctx,
 			resolved.Node.Version, resolved.Node.VersionFile, installOpts); err != nil {
-			return count, err
+			return count, allSources, err
 		}
 	}
 
@@ -416,7 +596,7 @@ func (r *Restorer) installPackages(ctx context.Context, opts Options, resolved *
 	if err := cache.Save(); err != nil {
 		r.log().Warn("saving package cache", "error", err)
 	}
-	return count, nil
+	return count, allSources, nil
 }
 
 // updateLockfile records the confirmed state. An unreadable existing lockfile is replaced with a
@@ -549,26 +729,36 @@ func (r *Restorer) prune(ctx context.Context) {
 }
 
 // rollbackAfter rolls the file transaction back when a later step fails, and reports which
-// hooks already ran.
+// hooks or external repository mutations already ran.
 func (r *Restorer) rollbackAfter(tx *transaction.Transaction, step int, cause error) error {
 	err := fmt.Errorf("restore failed at step %d: %w", step, cause)
 	if rbErr := tx.Rollback(); rbErr != nil {
 		return fmt.Errorf("%w; rollback was incomplete: %w", err, rbErr)
 	}
-	return r.withHookReport(tx, fmt.Errorf("%w; the transaction was rolled back and your files are unchanged", err))
+	return r.withSideEffectReport(tx, fmt.Errorf("%w; the transaction was rolled back and your files are unchanged", err))
 }
 
-// withHookReport appends the hooks that already ran. Rollback restores files exactly; it cannot
-// un-run `systemctl restart`, and this report is the user's only record of what survived.
-func (r *Restorer) withHookReport(tx *transaction.Transaction, cause error) error {
-	if len(tx.ExecutedHooks) == 0 {
+// withSideEffectReport appends hooks and external package repository changes that already ran.
+// Rollback restores managed files exactly; it cannot un-run hooks or undo third-party package
+// source mutations, so this report is the user's record of what survived.
+func (r *Restorer) withSideEffectReport(tx *transaction.Transaction, cause error) error {
+	if len(tx.ExecutedHooks) == 0 && len(tx.ExternalChanges) == 0 {
 		return cause
 	}
-	// This report is not a warning to be suppressed: rollback restores files exactly, but
-	// `systemctl restart` has no inverse, and this is the user's only record of what survived.
-	msg := "\nThese hooks already ran and were NOT reversed; review them if they had lasting effects:"
-	for _, h := range tx.ExecutedHooks {
-		msg += fmt.Sprintf("\n  - %s (%s): %v [%s]", h.AssetID, h.Stage, h.Command, h.Result)
+	var msg string
+	if len(tx.ExecutedHooks) > 0 {
+		// This report is not a warning to be suppressed: rollback restores files exactly, but
+		// `systemctl restart` has no inverse, and this is the user's only record of what survived.
+		msg += "\nThese hooks already ran and were NOT reversed; review them if they had lasting effects:"
+		for _, h := range tx.ExecutedHooks {
+			msg += fmt.Sprintf("\n  - %s (%s): %v [%s]", h.AssetID, h.Stage, h.Command, h.Result)
+		}
+	}
+	if len(tx.ExternalChanges) > 0 {
+		msg += "\nThese external package repository changes were already applied and were NOT reversed:"
+		for _, c := range tx.ExternalChanges {
+			msg += fmt.Sprintf("\n  - [%s] %s (%s)", c.Provider, c.Action, c.Target)
+		}
 	}
 	//nolint:staticcheck // ST1005: this error is a multi-line user-facing report, not a clause
 	// another error wraps.

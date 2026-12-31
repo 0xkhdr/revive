@@ -5,10 +5,12 @@
 package doctor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/0xkhdr/revive/internal/engine"
 	"github.com/0xkhdr/revive/internal/lockfile"
@@ -16,6 +18,7 @@ import (
 	"github.com/0xkhdr/revive/internal/paths"
 	"github.com/0xkhdr/revive/internal/platform"
 	"github.com/0xkhdr/revive/internal/profile"
+	"github.com/0xkhdr/revive/internal/providers"
 )
 
 // ErrUnhealthy is returned when the report contains a critical issue. The CLI maps it to exit 1,
@@ -37,6 +40,7 @@ const (
 	CategoryManifest          = "manifest"
 	CategoryLockfile          = "lockfile"
 	CategorySystem            = "system"
+	CategoryPackageSource     = "package_source"
 	CategoryProfile           = "profile"
 	CategoryProfileResolution = "profile_resolution"
 	CategoryAssetSource       = "asset_source"
@@ -67,7 +71,10 @@ type Doctor struct {
 	Profiles     []string
 	Paths        paths.Config
 	Platform     *platform.Detector
-	Hostname     string
+	Runner       providers.Runner
+	// RootDir optionally prefixes system paths (/etc/apt/..., /etc/yum.repos.d/...) in tests.
+	RootDir  string
+	Hostname string
 	// Handler resolves targets and sources the same way planning does. Nil builds a default.
 	Handler *engine.Handler
 }
@@ -88,6 +95,7 @@ func (d *Doctor) Run() *Report {
 	}
 
 	d.checkSystem(report, resolved)
+	d.checkPackageSources(report, resolved)
 	d.checkAssets(report, resolved)
 	return finish(report)
 }
@@ -196,7 +204,7 @@ func (d *Doctor) checkSystem(report *Report, resolved *profile.Resolved) {
 func sortedGroups(resolved *profile.Resolved) []string {
 	var out []string
 	for _, group := range manifest.ListNames {
-		if len(resolved.Packages[group]) > 0 {
+		if len(resolved.Packages[group]) > 0 || resolved.Repositories.CountFor(group) > 0 {
 			out = append(out, group)
 		}
 	}
@@ -207,6 +215,82 @@ func sortedGroups(resolved *profile.Resolved) []string {
 		out = append(out, "node")
 	}
 	return out
+}
+
+func (d *Doctor) runner() providers.Runner {
+	if d.Runner != nil {
+		return d.Runner
+	}
+	return providers.ExecRunner{}
+}
+
+// checkPackageSources inspects declared third-party repositories, remotes, and taps read-only
+// and reports missing, drifted, or misconfigured sources on this host.
+func (d *Doctor) checkPackageSources(report *Report, resolved *profile.Resolved) {
+	detector := d.Platform
+	if detector == nil {
+		detector = platform.Default
+	}
+
+	deps := providers.Deps{
+		Runner:   d.runner(),
+		Platform: detector,
+		RootDir:  d.RootDir,
+	}
+	registry := providers.NewRegistry(deps, d.RepoDir, d.Paths.Home)
+	ctx := context.Background()
+
+	for _, entry := range registry.Ordered() {
+		if resolved.Repositories.CountFor(entry.Group) == 0 {
+			continue
+		}
+		sp, ok := entry.Provider.(providers.SourceProvider)
+		if !ok {
+			continue
+		}
+		report.ChecksRun++
+		if !detector.ManagerAppliesToOS(entry.Group) {
+			report.add(CategoryPackageSource, Info,
+				"%s repositories are declared but skipped on %s", entry.Group, detector.OS())
+			continue
+		}
+		if !detector.HasManager(entry.Group) {
+			continue
+		}
+
+		srcReport, err := sp.CheckSources(ctx, resolved.Repositories)
+		if err != nil {
+			report.add(CategoryPackageSource, Warning,
+				"%s source check failed: %s", entry.Group, err)
+			continue
+		}
+		for _, st := range srcReport.Statuses {
+			report.ChecksRun++
+			if st.Present || st.Skipped {
+				continue
+			}
+			report.add(CategoryPackageSource, Warning,
+				"%s source %q is not ready on this host: %s", st.Provider, st.Name, st.Reason)
+		}
+	}
+
+	// Check Flatpak remote:ref packages reference either a declared remote or one present on host.
+	declaredRemotes := make([]string, 0, len(resolved.Repositories.Flatpak))
+	for _, r := range resolved.Repositories.Flatpak {
+		declaredRemotes = append(declaredRemotes, r.Name)
+	}
+	for _, pkg := range resolved.Packages["flatpak"] {
+		remote, _, hasRemote := manifest.ParseFlatpakRef(pkg)
+		if !hasRemote {
+			continue
+		}
+		report.ChecksRun++
+		if !slices.Contains(declaredRemotes, remote) {
+			report.add(CategoryPackageSource, Warning,
+				"flatpak package %q references remote %q which is not declared under repositories.flatpak",
+				pkg, remote)
+		}
+	}
 }
 
 func (d *Doctor) checkAssets(report *Report, resolved *profile.Resolved) {

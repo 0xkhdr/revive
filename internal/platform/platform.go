@@ -21,9 +21,19 @@ type Detector struct {
 	OSRelease string
 	// GOOS overrides the compiled-in operating system. Empty means runtime.GOOS.
 	GOOS string
+	// GOARCH overrides the compiled-in CPU architecture. Empty means runtime.GOARCH.
+	GOARCH string
 
 	mu    sync.Mutex
 	tools map[string]bool
+}
+
+// OSReleaseInfo holds parsed fields from /etc/os-release.
+type OSReleaseInfo struct {
+	ID              string
+	VersionID       string
+	VersionCodename string
+	UbuntuCodename  string
 }
 
 // Default is the process-wide detector.
@@ -68,11 +78,63 @@ func (d *Detector) HasTool(name string) bool {
 	return ok
 }
 
-// Distro returns the lowercased ID from /etc/os-release, or "" on a non-Linux system or when the
-// file is unreadable. Doctor uses it to tell the user which package managers make sense here.
-func (d *Detector) Distro() string {
+// Arch returns the Go architecture name: amd64, arm64, etc.
+func (d *Detector) Arch() string {
+	if d.GOARCH != "" {
+		return d.GOARCH
+	}
+	return runtime.GOARCH
+}
+
+// AptArch returns the Debian/APT architecture name corresponding to Arch().
+func (d *Detector) AptArch() string {
+	switch d.Arch() {
+	case "amd64":
+		return "amd64"
+	case "arm64":
+		return "arm64"
+	case "386":
+		return "i386"
+	case "arm":
+		return "armhf"
+	case "ppc64le":
+		return "ppc64el"
+	case "s390x":
+		return "s390x"
+	case "riscv64":
+		return "riscv64"
+	default:
+		return d.Arch()
+	}
+}
+
+// RPMArch returns the RPM/DNF architecture name corresponding to Arch().
+func (d *Detector) RPMArch() string {
+	switch d.Arch() {
+	case "amd64":
+		return "x86_64"
+	case "arm64":
+		return "aarch64"
+	case "386":
+		return "i686"
+	case "arm":
+		return "armv7hl"
+	case "ppc64le":
+		return "ppc64le"
+	case "s390x":
+		return "s390x"
+	case "riscv64":
+		return "riscv64"
+	default:
+		return d.Arch()
+	}
+}
+
+// OSReleaseInfo parses standard keys from /etc/os-release on Linux. On non-Linux hosts or when
+// the file cannot be read, it returns the zero value.
+func (d *Detector) OSReleaseInfo() OSReleaseInfo {
 	if !d.IsLinux() {
-		return ""
+		return OSReleaseInfo{}
 	}
 	path := d.OSRelease
 	if path == "" {
@@ -80,19 +142,62 @@ func (d *Detector) Distro() string {
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return OSReleaseInfo{}
 	}
 	defer func() { _ = f.Close() }()
 
+	var info OSReleaseInfo
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		key, value, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
-		if !ok || key != "ID" {
+		if !ok {
 			continue
 		}
-		return strings.ToLower(strings.Trim(value, `"'`))
+		val := strings.Trim(value, `"'`)
+		switch key {
+		case "ID":
+			info.ID = strings.ToLower(val)
+		case "VERSION_ID":
+			info.VersionID = val
+		case "VERSION_CODENAME":
+			info.VersionCodename = strings.ToLower(val)
+		case "UBUNTU_CODENAME":
+			info.UbuntuCodename = strings.ToLower(val)
+		}
 	}
-	return ""
+	return info
+}
+
+// Distro returns the lowercased ID from /etc/os-release, or "" on a non-Linux system or when the
+// file is unreadable. Doctor uses it to tell the user which package managers make sense here.
+func (d *Detector) Distro() string {
+	return d.OSReleaseInfo().ID
+}
+
+// Codename returns the distribution codename (preferring UBUNTU_CODENAME for Ubuntu derivatives,
+// falling back to VERSION_CODENAME), or "" when unavailable.
+func (d *Detector) Codename() string {
+	info := d.OSReleaseInfo()
+	if info.UbuntuCodename != "" {
+		return info.UbuntuCodename
+	}
+	return info.VersionCodename
+}
+
+// VersionID returns VERSION_ID from /etc/os-release, or "" when unavailable.
+func (d *Detector) VersionID() string {
+	return d.OSReleaseInfo().VersionID
+}
+
+// ManagerAppliesToOS reports whether a package manager group is applicable on this operating
+// system (for example, apt/dnf/flatpak/snap/pacman only apply on Linux).
+func (d *Detector) ManagerAppliesToOS(group string) bool {
+	switch group {
+	case "apt", "dnf", "flatpak", "snap", "pacman":
+		return d.IsLinux()
+	default:
+		return true
+	}
 }
 
 // managerBinaries maps a manifest package group to the binaries that must be present.

@@ -125,6 +125,24 @@ func TestRecoverReportsExecutedHooks(t *testing.T) {
 	require.Contains(t, out, "nginx")
 }
 
+// External package repository changes are reported on recovery alongside hooks.
+func TestRecoverReportsExternalChanges(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	require.NoError(t, os.MkdirAll(h.env.Paths.JournalDir, 0o755))
+	require.NoError(t, transaction.WriteJournal(h.env.Paths.JournalPath("repoed"), &transaction.Journal{
+		TxID: "repoed", Status: transaction.StatusExecuting, Timestamp: 1700000000,
+		ExternalChanges: []transaction.ExternalChange{
+			{Provider: "apt", Target: "/etc/apt/sources.list.d/docker.sources", Action: "wrote apt repository docker"},
+		},
+	}))
+
+	out, err := h.run("recover", "--auto")
+	require.NoError(t, err)
+	require.Contains(t, out, "external package repository changes were already applied and were NOT reversed")
+	require.Contains(t, out, "/etc/apt/sources.list.d/docker.sources")
+}
+
 // Phase 11: a restore refuses to start with an unrecovered journal. [DIVERGE]
 func TestRestoreRefusesWithAnUnrecoveredJournal(t *testing.T) {
 	t.Parallel()

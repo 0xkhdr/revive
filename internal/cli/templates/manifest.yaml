@@ -1,0 +1,47 @@
+# Revive manifest. See https://github.com/0xkhdr/revive for the full schema.
+version: 2
+
+# Files and directories rv manages. `source` is relative to this file and must stay inside
+# the repository; `target` may use ${VAR} and ${VAR:-default}.
+assets:
+  - id: example_zshrc
+    type: symlink            # symlink | copy | template | secret
+    source: assets/zshrc
+    target: ${HOME}/.zshrc
+    permissions: "0644"
+    conflict_strategy: prompt  # prompt | overwrite | skip | abort
+
+# age-encrypted files. These always land at mode 0600.
+secrets: []
+
+# Packages, by manager. A profile pulls in a whole group by name.
+packages:
+  brew: []
+  apt: []
+  flatpak: []
+  snap: []
+  pacman: []
+  dnf: []
+  nix: []
+  cargo: []
+  pip: []
+  docker:
+    images: []
+  node:
+    version_file: null
+    version: null
+
+profiles:
+  base:
+    assets: [example_zshrc]
+    secrets: []
+    packages: []
+
+# Per-host overrides layered on top of a resolved profile.
+machine_overrides:
+  enabled: true
+  path: "machine/{hostname}.yaml"
+
+backup_retention:
+  max_count: 10
+  max_age_days: 30
